@@ -10,7 +10,9 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from vllm_ascend.ascend_config import ReplaySSMConfig
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.models.gdn_replay_layout import GDNReplayLayout
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -59,6 +61,21 @@ def _uses_gdn_recoverssm(vllm_config: "VllmConfig") -> bool:
     return vllm_config.cache_config.use_replayssm and is_gdn_model(vllm_config) and (num_spec or 0) > 0
 
 
+def use_gdn_deferred_flush(vllm_config: "VllmConfig") -> bool:
+    return _uses_gdn_recoverssm(vllm_config) and ReplaySSMConfig.from_vllm_config(vllm_config).defer_flush
+
+
+def gdn_replay_layout_from_config(vllm_config: "VllmConfig") -> GDNReplayLayout:
+    hf = vllm_config.model_config.hf_text_config
+    spec = vllm_config.speculative_config
+    return GDNReplayLayout(
+        num_value_heads=hf.linear_num_value_heads // vllm_config.parallel_config.tensor_parallel_size,
+        num_speculative_tokens=(spec.num_speculative_tokens or 0) if spec is not None else 0,
+        value_dim=hf.linear_value_head_dim,
+        key_dim=hf.linear_key_head_dim,
+    )
+
+
 def validate_qwen_gdn_recoverssm(config: "VllmConfig") -> None:
     if get_current_hardware_profile().supports(HardwareCapability.GDN_COMPATIBILITY):
         raise ValueError("Qwen GDN RecoverSSM (--use-replayssm) is not supported on Ascend 310P")
@@ -99,16 +116,22 @@ def validate_qwen_gdn_recoverssm(config: "VllmConfig") -> None:
         raise ValueError("Qwen GDN RecoverSSM TP size must divide key and value heads")
     if hf.linear_num_key_heads < 1 or hf.linear_num_value_heads % hf.linear_num_key_heads:
         raise ValueError("Qwen GDN RecoverSSM requires integral GQA")
+    ReplaySSMConfig.from_vllm_config(config).validate(config)
 
 
 def gdn_mamba_state_dtype_from_config(vllm_config: "VllmConfig") -> tuple[torch.dtype, ...]:
     # Keep platform configuration validation independent of layer imports.
     from vllm.model_executor.layers.mamba.mamba_utils import MambaStateDtypeCalculator
 
+    ssm_dtype = vllm_config.cache_config.mamba_ssm_cache_dtype
+    if use_gdn_deferred_flush(vllm_config):
+        ReplaySSMConfig.from_vllm_config(vllm_config).validate(vllm_config)
+        if ssm_dtype == "auto":
+            ssm_dtype = vllm_config.model_config.hf_text_config.mamba_ssm_dtype
     dtypes = MambaStateDtypeCalculator.gated_delta_net_state_dtype(
         vllm_config.model_config.dtype,
         vllm_config.cache_config.mamba_cache_dtype,
-        vllm_config.cache_config.mamba_ssm_cache_dtype,
+        ssm_dtype,
     )
     return (*dtypes, torch.float32) if _uses_gdn_recoverssm(vllm_config) else dtypes
 
@@ -131,6 +154,9 @@ def gdn_mamba_state_shape_from_config(vllm_config: "VllmConfig") -> tuple[tuple[
         num_spec,
     )
     if _uses_gdn_recoverssm(vllm_config):
+        if use_gdn_deferred_flush(vllm_config):
+            ReplaySSMConfig.from_vllm_config(vllm_config).validate(vllm_config)
+            return (*shapes, gdn_replay_layout_from_config(vllm_config).storage_shape)
         shapes = (
             *shapes,
             (hf.linear_num_value_heads // tp_size, num_spec + 1, hf.linear_value_head_dim + hf.linear_key_head_dim + 1),

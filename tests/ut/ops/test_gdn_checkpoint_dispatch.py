@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm_ascend.models.gdn_replay_layout import GDNReplayLayout
 from vllm_ascend.ops import gdn_checkpoint
 from vllm_ascend.ops.triton.fla import chunk
 
@@ -92,6 +93,49 @@ def test_checkpoint_export_uses_metadata_and_cache_dtype(monkeypatch, creates_ch
     assert layer._checkpoint_exporter.export.call_count == int(creates_checkpoint)
     if creates_checkpoint:
         assert layer._checkpoint_exporter.export.call_args.kwargs["raw_qkv"] is raw
+
+
+def test_checkpoint_export_resets_only_written_deferred_pages(monkeypatch):
+    layout = GDNReplayLayout(num_value_heads=2, num_speculative_tokens=7, value_dim=8, key_dim=4)
+    # Keep physical page padding to exercise the header's strided view.
+    storage = torch.zeros((5, layout.storage_elements + 16))[:, : layout.storage_elements]
+    pending_lens, _ = layout.unpack(storage)
+    pending_lens.fill_(6)
+    initial = torch.zeros(4, 2, 8, 4)
+    final = initial.transpose(-1, -2).contiguous()
+    checkpoint = SimpleNamespace(
+        state_indices=torch.tensor([1, 0, 2, 3]),
+        checkpoint_offsets=torch.tensor([64, 0, 0, 128]),
+    )
+    metadata = SimpleNamespace(
+        checkpoint=checkpoint,
+        prefill_query_start_loc=torch.tensor([0, 128, 256, 384, 512]),
+        non_spec_prefill_metadata=SimpleNamespace(chunk=chunk_metadata()),
+    )
+    exporter = Mock()
+    layer = SimpleNamespace(
+        _ascend_checkpoint_workspace=torch.zeros_like(final),
+        kv_cache=(torch.zeros(5, 3, 4), torch.zeros(5, 2, 8, 4), storage),
+        _checkpoint_exporter=SimpleNamespace(export=exporter),
+        _gdn_replay_layout=layout,
+    )
+    monkeypatch.setattr(gdn_checkpoint, "chunk_gated_delta_rule_checkpoint", Mock(return_value=(torch.empty(1), final)))
+
+    def reset(pending, indices, *, valid_offsets):
+        exporter.assert_called_once()
+        assert pending.data_ptr() == pending_lens.data_ptr()
+        assert pending.stride() == pending_lens.stride()
+        assert indices is checkpoint.state_indices
+        assert valid_offsets is checkpoint.checkpoint_offsets
+        pending[indices[(indices > 0) & (valid_offsets > 0)]] = 0
+
+    reset_pending = Mock(side_effect=reset)
+    monkeypatch.setattr(gdn_checkpoint, "reset_gdn_pending_state", reset_pending)
+    gdn_checkpoint.run_gdn_checkpoint_prefill(
+        layer, metadata, torch.empty(512, 4), *(torch.empty(1) for _ in range(5)), initial
+    )
+    reset_pending.assert_called_once()
+    assert pending_lens.tolist() == [6, 0, 6, 0, 6]
 
 
 @pytest.mark.parametrize(

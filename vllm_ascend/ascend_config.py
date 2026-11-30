@@ -67,6 +67,51 @@ def validate_additional_config_bool(value: Any, path: str) -> bool:
 
 
 @config(config=ConfigDict(frozen=True))
+class ReplaySSMConfig:
+    """Opt-in deferred checkpoint writes for paged GDN ReplaySSM.
+
+    Parsing is also used by platform cache descriptors before the global
+    AscendConfig exists. Keep those callers on this same typed path.
+    """
+
+    defer_flush: bool = False
+
+    @classmethod
+    def from_vllm_config(cls, vllm_config: VllmConfig) -> ReplaySSMConfig:
+        additional_config = getattr(vllm_config, "additional_config", None) or {}
+        value = additional_config.get("replayssm_config", {})
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, dict):
+            raise ValueError("additional_config.replayssm_config must be a dict")
+        return cls(**value)
+
+    def validate(self, vllm_config: VllmConfig) -> None:
+        if not self.defer_flush:
+            return
+        # The model descriptor imports this config class; resolve the selector
+        # only during validation to avoid a module-initialization cycle.
+        from vllm_ascend.models.qwen_gdn_recoverssm import is_gdn_model
+
+        cache = vllm_config.cache_config
+        spec = vllm_config.speculative_config
+        if not cache.use_replayssm or not is_gdn_model(vllm_config):
+            raise ValueError("replayssm_config.defer_flush requires --use-replayssm with a supported GDN model")
+        if spec is None or (spec.num_speculative_tokens or 0) < 1:
+            raise ValueError("replayssm_config.defer_flush requires at least one speculative token")
+        if getattr(vllm_config, "kv_transfer_config", None) is not None:
+            raise ValueError(
+                "replayssm_config.defer_flush does not support KV transfer: "
+                "connector publication can precede accepted-state materialization"
+            )
+        ssm_dtype = cache.mamba_ssm_cache_dtype
+        if ssm_dtype == "auto":
+            ssm_dtype = getattr(vllm_config.model_config.hf_text_config, "mamba_ssm_dtype", None)
+        if ssm_dtype != "float32":
+            raise ValueError("replayssm_config.defer_flush requires FP32 SSM checkpoints")
+
+
+@config(config=ConfigDict(frozen=True))
 class KVPPConfig:
     """Configuration for KV layer parallelism on Ascend."""
 
@@ -717,6 +762,7 @@ class AscendConfig:
     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
+    replayssm_config: ReplaySSMConfig = dataclasses.field(default_factory=ReplaySSMConfig)
     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
 
@@ -791,6 +837,7 @@ class AscendConfig:
         from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 
         vc = vllm_config
+        self.replayssm_config.validate(vc)
         validate_expert_offload_config(self.expert_offload_config, vc, self)
         if self.shared_engram is not None and self.shared_engram.backend in ("a2", "a5"):
             if getattr(vc, "shutdown_timeout", 0) <= 0:

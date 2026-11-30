@@ -7,6 +7,7 @@ from functools import wraps
 from pydantic.dataclasses import rebuild_dataclass
 from vllm.config import VllmConfig
 
+from vllm_ascend.ascend_config import ReplaySSMConfig
 from vllm_ascend.models.glm5next.recoverssm_config import is_glm_recoverssm_model, validate_glm_recoverssm
 from vllm_ascend.models.kimi_k3.recoverssm_config import (
     use_request_indexed_kda_recoverssm,
@@ -19,6 +20,7 @@ _original_validate = VllmConfig.validate_mamba_cached_kernel
 
 @wraps(_original_validate)
 def validate_mamba_cached_kernel(config):
+    ReplaySSMConfig.from_vllm_config(config).validate(config)
     if config.cache_config.use_replayssm:
         if is_gdn_model(config):
             validate_qwen_gdn_recoverssm(config)

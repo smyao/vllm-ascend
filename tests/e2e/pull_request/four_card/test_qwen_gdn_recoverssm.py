@@ -9,7 +9,8 @@ from tests.e2e.pull_request.utils import assert_valid_generation_outputs
 
 
 @pytest.mark.parametrize("cache_mode", ["none", "align"])
-def test_qwen36_recoverssm_matches_mtp_baseline_and_graph(cache_mode):
+@pytest.mark.parametrize("num_spec,defer_flush", [(4, False), (7, True)], ids=["immediate-mtp4", "deferred-mtp7"])
+def test_qwen36_recoverssm_matches_mtp_baseline_and_graph(cache_mode, num_spec, defer_flush):
     prompts = ["What is 17 times 23?", "Explain why the sky is blue.", "Write a Python function to reverse a list."]
     if cache_mode == "align":
         prefix = "This is shared background context for the following question. " * 128
@@ -25,7 +26,8 @@ def test_qwen36_recoverssm_matches_mtp_baseline_and_graph(cache_mode):
             mamba_cache_mode=cache_mode,
             enable_prefix_caching=cache_mode == "align",
             use_replayssm=use_replayssm,
-            speculative_config={"method": "mtp", "num_speculative_tokens": 4},
+            speculative_config={"method": "mtp", "num_speculative_tokens": num_spec},
+            additional_config={"replayssm_config": {"defer_flush": defer_flush and use_replayssm}},
             enforce_eager=eager,
             max_model_len=4096,
             max_num_seqs=8,

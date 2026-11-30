@@ -50,10 +50,16 @@ from vllm_ascend.device.hardware_profile import (
     get_current_hardware_profile,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import record_attention_compute_start
+from vllm_ascend.models.qwen_gdn_recoverssm import (
+    gdn_mamba_state_dtype_from_config,
+    gdn_replay_layout_from_config,
+    use_gdn_deferred_flush,
+)
 from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_gdn_checkpoint_prefill
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
+from vllm_ascend.ops.triton.gdn.gdn_recoverssm_commit import materialize_gdn_pending_state
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen, extract_last_width
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
@@ -427,6 +433,8 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.num_spec,
         )
         if getattr(self, "use_gdn_recoverssm", False):
+            if getattr(self, "vllm_config", None) is not None and use_gdn_deferred_flush(self.vllm_config):
+                return (*shapes, gdn_replay_layout_from_config(self.vllm_config).storage_shape)
             return (
                 *shapes,
                 (self.num_v_heads // self.tp_size, self.num_spec + 1, self.head_v_dim + self.head_k_dim + 1),
@@ -434,6 +442,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         return shapes
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
+        if (
+            getattr(self, "use_gdn_recoverssm", False)
+            and getattr(self, "vllm_config", None) is not None
+            and use_gdn_deferred_flush(self.vllm_config)
+        ):
+            return gdn_mamba_state_dtype_from_config(self.vllm_config)
         dtypes = GatedDeltaNetAttention.get_state_dtype(self)
         return (*dtypes, torch.float32) if getattr(self, "use_gdn_recoverssm", False) else dtypes
 
@@ -579,6 +593,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         non_spec_state_indices_tensor = attn_metadata.non_spec_state_indices_tensor  # noqa: E501
         self_kv_cache = self.kv_cache
         ssm_state = self_kv_cache[1]
+        replay_state = self_kv_cache[2] if getattr(self, "use_gdn_recoverssm", False) else None
+        pending_lens = None
+        replay_layout = getattr(self, "_gdn_replay_layout", None)
+        if replay_layout is not None:
+            pending_lens, replay_state = replay_layout.unpack(replay_state)
         num_actual_tokens = attn_metadata.num_actual_tokens
 
         mixed_qkv = mixed_qkv[:num_actual_tokens]
@@ -832,6 +851,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             if use_recoverssm:
                 assert a_spec is not None
                 assert b_spec is not None
+                replay_kwargs = (
+                    {"pending_lens": pending_lens, "replay_capacity": replay_layout.capacity}
+                    if replay_layout is not None
+                    else {}
+                )
                 core_attn_out_spec = gdn_recoverssm_verify(
                     self.A_log,
                     a_spec,
@@ -841,10 +865,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     key_spec,
                     value_spec,
                     checkpoint_state=ssm_state,
-                    replay_cache=self_kv_cache[2],
+                    replay_cache=replay_state,
                     query_start_loc=spec_causal_conv1d_meta.query_start_loc,
                     state_indices=spec_state_indices_tensor[:, 0],
                     spec_query_len=self.num_spec + 1,
+                    **replay_kwargs,
                 )
             else:
                 assert g_spec is not None
@@ -889,6 +914,18 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         else:
             core_attn_out_spec, last_recurrent_state = None, None
 
+        # Active decodes normally use RecoverSSM even with no drafts. Keep the
+        # ordinary recurrent fallback correct when metadata routes a row here.
+        if replay_layout is not None and attn_metadata.num_decodes > 0:
+            materialize_gdn_pending_state(
+                ssm_state,
+                replay_state,
+                pending_lens,
+                _flatten_recurrent_state_indices(non_spec_state_indices_tensor, num_decode_tokens),
+                spec_query_len=self.num_spec + 1,
+                replay_capacity=replay_layout.capacity,
+            )
+
         # 2.2: Process non-spec-decode part in mixed non-spec batches
         if split_non_spec:
             assert g_non_spec is not None
@@ -930,6 +967,19 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             assert prefill_has_initial_state is not None
             assert g_non_spec is not None
             assert beta_non_spec is not None
+            if replay_layout is not None:
+                # Fresh/recycled pages can contain arbitrary old headers. Only
+                # restore rows with an initial state, then reset every selected
+                # header before prefill overwrites its final checkpoint.
+                materialize_gdn_pending_state(
+                    ssm_state,
+                    replay_state,
+                    pending_lens,
+                    prefill_state_indices,
+                    spec_query_len=self.num_spec + 1,
+                    replay_capacity=replay_layout.capacity,
+                    has_initial_state=prefill_has_initial_state,
+                )
             if split_non_spec:
                 if not split_conv:
                     query_non_spec = query_non_spec[:, num_decode_tokens:]

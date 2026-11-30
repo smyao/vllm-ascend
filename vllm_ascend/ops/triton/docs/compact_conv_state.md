@@ -30,9 +30,18 @@ channel stride from the stride table.
 | `align_mode` | Attribute | Enables the boundary copy for a valid boundary page | Python bool | Scalar |
 | `dim_stride` | Attribute | Shared channel stride, or `None` for per-layer strides | Python int or `None` | Scalar |
 | `null_block_id` | Attribute | Page IDs at or below this value are inactive | Python int | Scalar |
+| `pending_base_addrs`, `pending_block_strides` | Input | Optional per-layer INT32 counter addresses and page strides for deferred GDN | INT64 | Contiguous `[L]` each |
+| `next_pending_lens` | Input | Deferred counts from the commit planner | INT32 | Contiguous `[B]` |
 
 The wrapper returns `None`. The final and optional boundary histories are
 written in place to the layer caches.
+
+Deferred GDN supplies all three optional counter tensors. Its SSM commit
+must complete on the same stream before this launch. Channel tile zero
+publishes the final page's next pending count and clears a valid boundary
+page's count. Other tiles never read or write counters. Consumers must wait
+for the complete launch; no cross-tile synchronization is required. The
+convolution lengths remain per-round even when SSM uses cumulative lengths.
 
 ## Constraints
 

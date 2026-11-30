@@ -72,11 +72,37 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_pcp_o_proj_weight_sharding` | bool | `True` | Whether PCP shards O-projection weights across the PCP group. This option controls SFA-PCP `o_proj` and DSA-PCP two-stage O-projection (`wo_a`/`wo_b`). If the weight method or PCP partition does not support sharding, the option is disabled with a warning. Set it to `false` at server startup to disable sharding. Other attention backends do not use this option. |
 | `enable_pcp_embedding_lmhead_weight_sharding` | bool | `True` | Whether PCP shards embedding and LM Head weights across PCP ranks inside each TP shard. This option is enabled by default, takes effect when PCP size is greater than 1, and is incompatible with batch-sharded sampling (`enable_batch_sharded_sampling`) and fine-grained TP for these modules. |
 | `rejection_sampler_config`          | dict | `{}`    | Configures entropy verification for speculative decoding. |
+| `replayssm_config`                  | dict | `{}`    | Configures deferred GDN ReplaySSM checkpoint writes. See [ReplaySSM configuration](#replayssm_config). |
 | `multistream_dsv4_dsa_overlap`      | bool | `True`  | Whether to enable DSA multi-stream overlap for DeepSeek V4. For PCP batches with global prefill, this option controls overlap of local Q projection with global cache preparation on nonempty query shards. Set it to `false` to run these operations serially.  |
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
 
 The details of each configuration option are as follows:
+
+<span id="replayssm_config"></span>**replayssm_config**
+
+| Name | Type | Default | Description |
+| ---- | ---- | ------- | ----------- |
+| `defer_flush` | bool | `False` | Accumulate accepted GDN replay records across decode rounds before writing the full SSM checkpoint. Requires `--use-replayssm`, speculative decoding, and FP32 SSM checkpoints. |
+
+Enable this startup-only policy with
+`--additional-config '{"replayssm_config":{"defer_flush":true}}'`.
+With `D` speculative tokens, the flush threshold is `D` accepted state steps
+and the record capacity is `2*D`: for MTP=7, a page holds 14 records and
+flushes when the accepted prefix reaches 7. The accepted count includes the
+ordinary target input step. The next verify restores any pending accepted
+records before evaluating new candidates. Checkpoint boundaries and state
+handoffs may require earlier materialization.
+
+Deferred flush currently rejects KV transfer configurations. Connectors can
+publish a layer before acceptance and materialization complete; the existing
+per-round ReplaySSM path remains available for those deployments.
+
+Convolution history is updated after every round. The policy preserves FP32
+records and uses the existing paged cache allocation; it does not allocate
+a separate batch-sized record scratch. Disabling this option retains the
+existing per-round checkpoint writes. Existing `--use-replayssm` alone does
+not select the deferred policy, allowing baseline comparisons and rollback.
 
 <span id="runtime_guard"></span>**runtime_guard**
 

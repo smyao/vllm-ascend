@@ -23,9 +23,14 @@ import numpy as np
 import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
-from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.model_executor.layers.mamba.mamba_utils import (
+    get_temporal_copy_spec,
+    is_conv_state_dim_first,
+)
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.worker import mamba_utils
+from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
     MambaHybridAttnMetadata,
@@ -39,6 +44,7 @@ from vllm.v1.worker.mamba_utils import (
 )
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.models.qwen_gdn_recoverssm import use_gdn_deferred_flush
 from vllm_ascend.utils import model_uses_kimi_kda, model_uses_kpool_indexer
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
@@ -93,6 +99,33 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         self._layerwise_mamba_copy: _LayerwiseMambaCopyState | None = None
         self._layer_state_ranges: dict[str, tuple[int, int]] | None = None
         self._pending_bulk_copy: tuple[MambaSpecDecodeGPUContext, int, torch.Tensor] | None = None
+
+    def _ensure_mamba_state_copy_funcs(self, kv_cache_config: KVCacheConfig) -> None:
+        if self._mamba_state_copy_funcs is not None:
+            return
+        mamba_groups = get_mamba_groups(kv_cache_config)
+        mamba_types = {spec.mamba_type for spec in mamba_groups}
+        copy_funcs = self.model.get_mamba_state_copy_funcs(mamba_types)
+        gdn_type = MambaAttentionBackendEnum.GDN_ATTN
+        if gdn_type in mamba_types and use_gdn_deferred_flush(self.vllm_config):
+            # A running GDN state is the checkpoint plus its pending records.
+            # Move the packed header/records together with the checkpoint when
+            # align pre-copy selects a new private running page. Copying only
+            # conv/checkpoint would silently lose the unflushed accepted tokens.
+            # The temporal descriptor copies the complete flat third component,
+            # including its header and alignment padding, in the existing launch.
+            copy_funcs = dict(copy_funcs)
+            copy_funcs[gdn_type] = (*copy_funcs[gdn_type], get_temporal_copy_spec)
+        validate_mamba_state_copy_funcs(mamba_groups, copy_funcs)
+        self._mamba_state_copy_funcs = copy_funcs
+
+    def initialize_kv_cache(self, kv_cache_config: KVCacheConfig, block_tables: BlockTables) -> None:
+        if self._align_mode or self._use_flashinfer_replayssm:
+            # Upstream allocates the context metadata from these descriptors.
+            # Install the third GDN component before that allocation, rather
+            # than extending an already initialized two-component context.
+            self._ensure_mamba_state_copy_funcs(kv_cache_config)
+        super().initialize_kv_cache(kv_cache_config, block_tables)
 
     def _get_layer_state_ranges(self, kv_cache_config: KVCacheConfig) -> dict[str, tuple[int, int]]:
         """Map every mamba layer name to its (start, end) range in the
@@ -215,12 +248,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         block_tables: tuple[torch.Tensor, ...],
     ) -> MambaSpecDecodeGPUContext:
         if self._mamba_ctx is None:
-            if self._mamba_state_copy_funcs is None:
-                mamba_groups = get_mamba_groups(kv_cache_config)
-                mamba_types = {spec.mamba_type for spec in mamba_groups}
-                copy_funcs = self.model.get_mamba_state_copy_funcs(mamba_types)
-                validate_mamba_state_copy_funcs(mamba_groups, copy_funcs)
-                self._mamba_state_copy_funcs = copy_funcs
+            self._ensure_mamba_state_copy_funcs(kv_cache_config)
             # vLLM #55688 counts state tensors from each layer's bindings.
             self._mamba_ctx = MambaSpecDecodeGPUContext.create(
                 max_num_reqs=self.max_num_reqs,

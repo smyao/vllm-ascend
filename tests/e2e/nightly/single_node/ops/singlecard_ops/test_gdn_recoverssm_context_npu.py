@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Single-card tests for GDN RecoverSSM cache binding and commit orchestration."""
 
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -22,6 +23,9 @@ from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.gdn_recoverssm_test
     verify,
 )
 from vllm_ascend.attention import recoverssm_gdn as gdn_context  # noqa: E402
+from vllm_ascend.models.gdn_replay_layout import GDNReplayLayout  # noqa: E402
+from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify  # noqa: E402
+from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace  # noqa: E402
 
 
 @pytest.fixture
@@ -270,3 +274,265 @@ def test_model_packed_page_commit(
         assert replay[..., :-1].count_nonzero() == 0
         assert (replay[..., -1] == 0.75).all()
         assert (raw[:, -256:] == 165).all()
+
+
+def deferred_packed_layer(device, channel_first):
+    """Use production header/record views inside the shared physical page."""
+    pages, hk, hv, dim, num_spec, padding = 5, 8, 24, 128, 7, 256
+    layout = GDNReplayLayout(hv, num_spec, dim, dim)
+    original_record_bytes = hv * layout.query_len * layout.record_width * 4
+    extra_bytes = layout.storage_elements * 4 - original_record_bytes
+    layer, raw = packed_layer(
+        device, pages, hk, hv, dim, dim, layout.query_len, torch.float32, channel_first, padding + extra_bytes
+    )
+    conv, checkpoint, original_replay = layer.kv_cache
+    storage = original_replay.as_strided((pages, layout.storage_elements), (original_replay.stride(0), 1))
+    storage.fill_(-91.0)
+    pending, records = layout.unpack(storage)
+    pending.zero_()
+    records.fill_(float("nan"))
+    # Bind both layers in channel-first logical order while retaining distinct
+    # physical conv strides, as the real context permits.
+    if not channel_first:
+        conv = conv.transpose(-1, -2)
+    layer.kv_cache = (conv, checkpoint, storage)
+    layer._gdn_replay_layout = layout
+    return layer, raw
+
+
+def check_deferred_padding(layer, raw):
+    layout = layer._gdn_replay_layout
+    storage = layer.kv_cache[2]
+    assert torch.all(storage[:, 1 : layout.header_elements] == -91.0)
+    data_per_head = layout.capacity * layout.record_width
+    for head in range(layout.num_value_heads):
+        end = layout.header_elements + head * layout.head_stride_elements + data_per_head
+        next_head = layout.header_elements + (head + 1) * layout.head_stride_elements
+        assert torch.all(storage[:, end:next_head] == -91.0)
+    assert torch.all(raw[:, -256:] == 165)
+
+
+@pytest.mark.parametrize("channel_first", [True, False])
+@pytest.mark.skip_global_cleanup
+@torch.inference_mode()
+def test_deferred_prefix_copy_preserves_header_bits_and_private_page(npu, channel_first):
+    layer, raw = deferred_packed_layer(npu, channel_first)
+    conv, checkpoint, storage = layer.kv_cache
+    pending, records = layer._gdn_replay_layout.unpack(storage)
+    source, destination = 1, 3
+    conv[source].fill_(3.5)
+    checkpoint[source].fill_(0.75)
+    records[source].fill_(0.125)
+    # Integer 6 aliases a subnormal FP32 value: a numerical cast or flush-to-
+    # zero in the actual NPU stack/copy path would corrupt this header.
+    pending[source] = 6
+    pending[destination] = 2
+    expected = raw.cpu()
+    expected[destination, :-256].copy_(expected[source, :-256])
+
+    copy_kv_cache_blocks_inplace(
+        [layer.kv_cache],
+        raw.shape[0],
+        [SimpleNamespace(src_block_id=source, dst_block_id=destination)],
+    )
+
+    # Compare bytes to cover conv, checkpoint, records, header, head padding,
+    # unchanged null/unrelated pages and the untouched physical page tail.
+    torch.testing.assert_close(raw.cpu(), expected, atol=0, rtol=0)
+    assert pending.cpu().tolist() == [0, 6, 0, 6, 0]
+    records[destination].zero_()
+    pending[destination] = 0
+    torch.testing.assert_close(raw[source].cpu(), expected[source], atol=0, rtol=0)
+    torch.testing.assert_close(raw[0].cpu(), expected[0], atol=0, rtol=0)
+    check_deferred_padding(layer, raw)
+
+
+@pytest.mark.parametrize("graph_mode", [False, True])
+@pytest.mark.skip_global_cleanup
+@torch.inference_mode()
+def test_deferred_context_accumulates_and_flushes_multiple_layers(npu, monkeypatch, record_property, graph_mode):
+    """All pending updates come from the real planner/commit/conv pipeline."""
+    monkeypatch.setattr(gdn_context, "is_conv_state_dim_first", lambda: True)
+    pairs = [deferred_packed_layer(npu, channel_first) for channel_first in (True, False)]
+    layers, backings = zip(*pairs)
+    context = gdn_context.GDNRecoverSSMCommitContext.create(layers, spec_query_len=8, max_num_reqs=4)
+    assert context.conv_shared_dim_stride is None
+    offsets = [0, 8, 16, 24, 24]
+    starts = torch.tensor(offsets, dtype=torch.int32, device=npu)
+    indices = torch.tensor([1, 2, 0, 3], dtype=torch.int32, device=npu)
+    counts = torch.zeros(4, dtype=torch.int32, device=npu)
+    golden = [layer.kv_cache[1].cpu().double() for layer in layers]
+    pending_cpu = [0] * 5
+
+    def commit():
+        context.commit(counts, indices, starts)
+
+    graph = None
+    if graph_mode:
+        # Capture with zero acceptance, which leaves all cache pages intact.
+        # Reuse the graph with different counts and page ordering each round.
+        commit()
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            commit()
+
+    # Round 1 accepts nothing for page 1 while P=3: the device header must
+    # retain that prefix even though the per-step plan marks the row inactive.
+    for step, accepted_by_page in enumerate(((3, 6), (0, 8), (3, 2), (1, 5), (0, 1), (8, 1))):
+        order = [1, 2, 0, 3] if step % 2 == 0 else [2, 1, 0, 3]
+        accepted = [accepted_by_page[page - 1] for page in order[:2]]
+        indices.copy_(torch.tensor(order, dtype=torch.int32, device=npu))
+        counts.copy_(torch.tensor([*accepted, 8, 8], dtype=torch.int32, device=npu))
+        expected_layers = []
+        for layer_no, (layer, cache) in enumerate(zip(layers, context.layer_caches)):
+            conv, checkpoint, _ = layer.kv_cache
+            before_state, before_conv = checkpoint.clone(), conv.clone()
+            before_pending = cache.pending_lens.clone()
+            inputs = model_inputs(npu, offsets[-1], 8, 24, 128, 128)
+            expected_out, histories, expected_records = cpu_reference(inputs, golden[layer_no], offsets, order)
+            output = gdn_recoverssm_verify(
+                *inputs,
+                checkpoint_state=checkpoint,
+                replay_cache=cache.replay,
+                pending_lens=cache.pending_lens,
+                replay_capacity=cache.replay_layout.capacity,
+                query_start_loc=starts,
+                state_indices=indices,
+                spec_query_len=8,
+            )
+            label = f"deferred/step{step}/layer{layer_no}"
+            check_accuracy(output, expected_out, record_property, f"{label}/verify")
+            torch.testing.assert_close(checkpoint, before_state, atol=0, rtol=0)
+            torch.testing.assert_close(cache.pending_lens, before_pending, atol=0, rtol=0)
+            expected_state, expected_conv = before_state.clone(), before_conv.clone()
+            for row, page in enumerate(order[:2]):
+                count, prior = accepted[row], pending_cpu[page]
+                check_accuracy(
+                    cache.replay[page, :, prior : prior + 8],
+                    expected_records[page],
+                    record_property,
+                    f"{label}/page{page}/records",
+                )
+                golden[layer_no][page] = histories[row][count]
+                if prior + count >= 7:
+                    expected_state[page].copy_(golden[layer_no][page])
+                if count:
+                    expected_conv[page, :, :HISTORY] = before_conv[page, :, count - 1 : count - 1 + HISTORY]
+                cache.replay[page, :, prior + count :].fill_(float("nan"))
+            expected_layers.append((expected_state, expected_conv, before_state))
+
+        if graph is None:
+            commit()
+        else:
+            graph.replay()
+        for row, page in enumerate(order[:2]):
+            total = pending_cpu[page] + accepted[row]
+            pending_cpu[page] = 0 if total >= 7 else total
+        for layer_no, (layer, cache, raw, expected) in enumerate(
+            zip(layers, context.layer_caches, backings, expected_layers)
+        ):
+            expected_state, expected_conv, before_state = expected
+            label = f"deferred/step{step}/layer{layer_no}"
+            check_accuracy(cache.checkpoint, expected_state, record_property, f"{label}/commit")
+            # Every page whose count remains pending retains its checkpoint
+            # bit for bit; inactive and null pages are also untouched.
+            unchanged = [0, 3, 4] + [page for page in order[:2] if pending_cpu[page] or not accepted[order.index(page)]]
+            torch.testing.assert_close(cache.checkpoint[unchanged], before_state[unchanged], atol=0, rtol=0)
+            torch.testing.assert_close(cache.conv, expected_conv, atol=0, rtol=0)
+            torch.testing.assert_close(
+                cache.pending_lens, torch.tensor(pending_cpu, dtype=torch.int32, device=npu), atol=0, rtol=0
+            )
+            check_deferred_padding(layer, raw)
+
+
+@pytest.mark.parametrize(
+    "prior,count,table",
+    [
+        pytest.param(13, 3, [1, 4], id="exact-boundary"),
+        pytest.param(14, 3, [1, 4], id="cross-boundary"),
+        pytest.param(1, 2, [3, 4], id="page-migration"),
+    ],
+)
+@pytest.mark.skip_global_cleanup
+@torch.inference_mode()
+def test_deferred_context_canonicalizes_boundaries_and_migration(
+    npu, monkeypatch, record_property, prior, count, table
+):
+    monkeypatch.setattr(gdn_context, "is_conv_state_dim_first", lambda: True)
+    pairs = [deferred_packed_layer(npu, channel_first) for channel_first in (True, False)]
+    layers, backings = zip(*pairs)
+    context = gdn_context.GDNRecoverSSMCommitContext.create(layers, spec_query_len=8, max_num_reqs=1)
+    starts = torch.tensor([0, 8], dtype=torch.int32, device=npu)
+    indices = torch.tensor([1], dtype=torch.int32, device=npu)
+    golden = [layer.kv_cache[1].cpu().double() for layer in layers]
+    first_count, block_size = 3, 16
+    expected_layers = []
+
+    for step, accepted in enumerate((first_count, count)):
+        for layer_no, (layer, cache) in enumerate(zip(layers, context.layer_caches)):
+            conv, checkpoint, _ = layer.kv_cache
+            before_state, before_conv = checkpoint.clone(), conv.clone()
+            inputs = model_inputs(npu, 8, 8, 24, 128, 128)
+            expected_out, histories, _ = cpu_reference(inputs, golden[layer_no], [0, 8], [1])
+            output = gdn_recoverssm_verify(
+                *inputs,
+                checkpoint_state=checkpoint,
+                replay_cache=cache.replay,
+                pending_lens=cache.pending_lens,
+                replay_capacity=14,
+                query_start_loc=starts,
+                state_indices=indices,
+                spec_query_len=8,
+            )
+            check_accuracy(output, expected_out, record_property, f"boundary/step{step}/layer{layer_no}/verify")
+            cache.replay[1, :, (first_count if step else 0) + accepted :].fill_(float("nan"))
+            if step == 0:
+                golden[layer_no][1] = histories[0][accepted]
+                expected_layers.append(before_state)
+                continue
+            expected_state, expected_conv = before_state.clone(), before_conv.clone()
+            final_page = table[(prior + count - 1) // block_size]
+            destinations = [(final_page, count)]
+            boundary_length = block_size - prior % block_size
+            if count >= boundary_length:
+                destinations.append((table[prior // block_size], boundary_length))
+            for destination, length in destinations:
+                expected_state[destination].copy_(histories[0][length])
+                expected_conv[destination, :, :HISTORY] = before_conv[1, :, length - 1 : length - 1 + HISTORY]
+            pending = [0, first_count, 0, 0, 0]
+            for destination, _ in destinations:
+                pending[destination] = 0
+            expected_layers[layer_no] = (expected_state, expected_conv, pending, before_state, destinations)
+
+        alignment = (
+            {
+                "block_table": torch.tensor([table], dtype=torch.int32, device=npu),
+                "num_computed_tokens": torch.tensor([prior], dtype=torch.int32, device=npu),
+                "mamba_block_size": block_size,
+            }
+            if step
+            else {}
+        )
+        context.commit(torch.tensor([accepted], dtype=torch.int32, device=npu), indices, starts, **alignment)
+        if step == 0:
+            for cache, initial in zip(context.layer_caches, expected_layers):
+                torch.testing.assert_close(cache.checkpoint, initial, atol=0, rtol=0)
+                assert cache.pending_lens.cpu().tolist() == [0, first_count, 0, 0, 0]
+
+    assert context.commit_plan.flush_lens.cpu().tolist() == [first_count + count]
+    assert context.commit_plan.next_pending_lens.cpu().tolist() == [0]
+    boundary_length = block_size - prior % block_size
+    assert context.commit_plan.state_boundary_recovery_lens.cpu().tolist() == [
+        first_count + boundary_length if count >= boundary_length else 0
+    ]
+    for layer_no, (layer, cache, raw, expected) in enumerate(
+        zip(layers, context.layer_caches, backings, expected_layers)
+    ):
+        state, conv, pending, before_state, destinations = expected
+        check_accuracy(cache.checkpoint, state, record_property, f"boundary/layer{layer_no}/commit")
+        untouched = sorted(set(range(5)) - {page for page, _ in destinations})
+        torch.testing.assert_close(cache.checkpoint[untouched], before_state[untouched], atol=0, rtol=0)
+        torch.testing.assert_close(cache.conv, conv, atol=0, rtol=0)
+        assert cache.pending_lens.cpu().tolist() == pending
+        check_deferred_padding(layer, raw)

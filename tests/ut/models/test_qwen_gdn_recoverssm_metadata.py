@@ -164,11 +164,13 @@ def test_commit_uses_gdn_context_and_returns_align_postprocess_metadata():
     assert postprocess.block_size == 64
 
 
-def test_context_factory_uses_gdn_pages_without_global_kda_patch(monkeypatch):
+@pytest.mark.parametrize("graph_rows", [8, 16])
+def test_context_factory_uses_gdn_pages_without_global_kda_patch(monkeypatch, graph_rows):
     builder = AscendGDNRecoverSSMMetadataBuilder.__new__(AscendGDNRecoverSSMMetadataBuilder)
     builder._context = None
     builder.layer_names = ["gdn.1", "gdn.2"]
     builder.num_spec = 4
+    builder._ones = torch.ones(graph_rows, dtype=torch.int32)
     layers = [object(), object()]
     builder.vllm_config = SimpleNamespace(
         compilation_config=SimpleNamespace(static_forward_context=dict(zip(builder.layer_names, layers))),
@@ -178,4 +180,4 @@ def test_context_factory_uses_gdn_pages_without_global_kda_patch(monkeypatch):
     monkeypatch.setattr(metadata_module.GDNRecoverSSMCommitContext, "create", create)
     assert builder._get_context() is create.return_value
     assert builder._get_context() is create.return_value
-    create.assert_called_once_with(layers, spec_query_len=5, max_num_reqs=12)
+    create.assert_called_once_with(layers, spec_query_len=5, max_num_reqs=max(12, graph_rows))

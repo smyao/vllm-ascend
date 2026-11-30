@@ -19,6 +19,14 @@ The next boundary is `(n // m + 1) * m`. When the accepted prefix reaches
 it, the boundary page is the completed block's page. At an exact boundary,
 the final and boundary page IDs coincide.
 
+With deferred GDN replay, the planner snapshots the source page's pending
+count `p`. It requests a full SSM flush of `p+c` records when `p+c >= D`,
+when an accepted block boundary exists, or when the final page differs from
+the source. Otherwise it retains `p+c` pending records. The SSM boundary
+length is `p + boundary_recovery_lens`; convolution continues using the
+original per-round `c` and `boundary_recovery_lens`. Inactive rows get zero
+deferred outputs and do not update their stored pending counts.
+
 ## Parameters
 
 `B` denotes the number of speculative rows.
@@ -37,8 +45,16 @@ the final and boundary page IDs coincide.
 | `state_commit_lens`, `boundary_commit_lens` | Output | Disjoint lengths for rows without and with a valid boundary page | INT32 in GDN | Contiguous vectors |
 | `final_state_indices`, `boundary_state_indices` | Output | Final and boundary page IDs | INT32 in GDN | Contiguous vectors |
 | `boundary_recovery_lens` | Output | Distance to the next boundary on live align rows, zero without align or on inactive rows | INT32 in GDN | Contiguous vector |
+| `pending_lens` | Input | Optional source-page pending counts for deferred GDN | INT32 | Strided page-indexed vector |
+| `flush_threshold` | Attribute | Accepted-record threshold `D`; default zero disables deferred planning | Python int | Scalar |
+| `flush_lens` | Output | Cumulative SSM flush length, or zero when no flush is needed | INT32 | Contiguous `[B]` |
+| `next_pending_lens` | Output | Pending count to publish after SSM and conv work | INT32 | Contiguous `[B]` |
+| `state_boundary_recovery_lens` | Output | Cumulative SSM boundary prefix length | INT32 | Contiguous `[B]` |
 
-The wrapper returns `None` and writes all six output vectors in place.
+The wrapper returns `None` and writes six output vectors in place, plus
+three deferred vectors when enabled. All deferred tensors must be supplied
+together with a positive threshold. The caller guarantees `0 <= p < D` and
+replay capacity of at least `D-1+Q`.
 
 ## Constraints
 
@@ -66,6 +82,10 @@ the wrapper and compares all six outputs against explicit integer expectations
 with zero tolerance. The two NPU cases cover identity and strided sampler
 mappings, oversized and negative acceptances, query and window clamping,
 empty and null rows, crossing and exact boundaries, and untouched capacity.
+Deferred cases cover all 63 combinations of `p=0..6` and `c=0..8`, strided
+page counters, mapped sampler rows, cumulative boundary lengths, and forced
+flush on page relocation. These new cases require NPU execution to validate
+backend compilation and launch behavior.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_prepare_commit_plan_npu.py

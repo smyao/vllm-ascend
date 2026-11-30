@@ -67,6 +67,10 @@ def _compact_conv_state_kernel(
     ALIGN_MODE: tl.constexpr,
     DIM_STRIDE: tl.constexpr = None,
     USE_1D_CHANNEL_GATHER: tl.constexpr = False,
+    pending_base_addrs_ptr=None,
+    pending_block_strides_ptr=None,
+    next_pending_lens_ptr=None,
+    PUBLISH_PENDING: tl.constexpr = False,
 ):
     pid_d = tl.program_id(0)
     pid_b = tl.program_id(1)
@@ -84,6 +88,22 @@ def _compact_conv_state_kernel(
 
     if final_state_idx <= null_block_id:
         return
+
+    if PUBLISH_PENDING:
+        if pid_d == 0:
+            # The SSM flush kernel precedes this launch on the same stream.
+            # Conv programs do not read these counters; subsequent consumers
+            # wait for the entire launch, including remaining conv tiles.
+            pending_base = tl.load(pending_base_addrs_ptr + pid_l).to(tl.pointer_type(tl.int32))
+            pending_stride = tl.load(pending_block_strides_ptr + pid_l)
+            next_pending = tl.load(next_pending_lens_ptr + pid_b)
+            tl.store(pending_base + final_state_idx * pending_stride, next_pending)
+            if ALIGN_MODE:
+                tl.store(
+                    pending_base + boundary_state_idx * pending_stride,
+                    0,
+                    mask=boundary_state_idx > null_block_id,
+                )
 
     base_addr = tl.load(conv_state_base_addrs_ptr + pid_l)
     block_stride = tl.load(conv_state_block_strides_ptr + pid_l)
@@ -153,9 +173,15 @@ def compact_conv_state(
     align_mode: bool,
     dim_stride: int | None,
     null_block_id: int,
+    pending_base_addrs: torch.Tensor | None = None,
+    pending_block_strides: torch.Tensor | None = None,
+    next_pending_lens: torch.Tensor | None = None,
 ) -> None:
     """Copy accepted convolution histories into the planned cache pages."""
     batch = state_indices.numel()
+    publish_pending = pending_base_addrs is not None
+    if publish_pending != (pending_block_strides is not None) or publish_pending != (next_pending_lens is not None):
+        raise ValueError("Deferred RecoverSSM finalization requires all pending-count descriptors")
     conv_dim = conv_state_ref.shape[1]
     num_layers = conv_state_base_addrs.numel()
     is_a5 = is_950()
@@ -182,5 +208,9 @@ def compact_conv_state(
         ALIGN_MODE=align_mode,
         DIM_STRIDE=dim_stride,
         USE_1D_CHANNEL_GATHER=not is_a5,
+        pending_base_addrs_ptr=pending_base_addrs,
+        pending_block_strides_ptr=pending_block_strides,
+        next_pending_lens_ptr=next_pending_lens,
+        PUBLISH_PENDING=publish_pending,
         num_warps=4,
     )

@@ -151,8 +151,9 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             assert meta.spec_state_indices_tensor is not None
             assert meta.spec_query_start_loc is not None
             base["spec_state_indices_tensor"] = meta.spec_state_indices_tensor[:, :1]
-            # The checkpoint already holds the accepted state. Size the
-            # one-token counts to the potentially graph-padded indices.
+            # Convolution history is compacted after every accepted prefix,
+            # including deferred SSM flushes. Size its one-token counts to the
+            # potentially graph-padded indices; SSM restores pending records.
             base["num_accepted_tokens"] = self._ones[: base["spec_state_indices_tensor"].shape[0]]
             if rows is None:
                 raise ValueError("GDN RecoverSSM: spec rows without draft counts")
@@ -217,7 +218,7 @@ class AscendGDNRecoverSSMMetadataBuilder(AscendGDNAttentionMetadataBuilder):
             self._context = GDNRecoverSSMCommitContext.create(
                 [layers[name] for name in self.layer_names],
                 spec_query_len=self.num_spec + 1,
-                max_num_reqs=self.vllm_config.scheduler_config.max_num_seqs,
+                max_num_reqs=max(self.vllm_config.scheduler_config.max_num_seqs, self._ones.shape[0]),
             )
         return self._context
 

@@ -41,6 +41,25 @@ State arithmetic and normalized keys are FP32; normalized keys are not rounded
 back to activation dtype before recording. Outputs are stored in the output
 tensor's dtype.
 
+### Deferred accepted records
+
+The optional `pending_lens` vector enables accumulation across verification
+rounds. For source page `p`, let `n = pending_lens[p]`. Before the current query,
+verify reconstructs its temporary FP32 state from the checkpoint and records
+`[0:n]`, using the same reverse accumulation as commit. It writes the new
+candidate records to `[n:n + query_length]`. The checkpoint, pending count,
+accepted prefix, and head padding remain unchanged. Reconstruction stays inside
+the kernel; it does not write an intermediate checkpoint to HBM.
+
+The caller publishes the accepted prefix after sampling and completes any
+required checkpoint flush before updating the count. With `Q=8`, `C=14`, and a
+flush threshold of 7, accepted lengths `3, 3, 3` leave counts `3, 6, 0`; the last
+round reconstructs a checkpoint from 9 records. Rejected candidate tails are
+never part of the next reconstruction.
+
+This mode requires FP32 checkpoints. Omitting `pending_lens` preserves the
+immediate path, including BF16 checkpoint support.
+
 ### Kernel launch
 
 The grid is `(ceil(V / BV), HV, B)`. Verify uses `BK=next_power_of_2(K)` and normally
@@ -52,7 +71,7 @@ options participate in specialization; variable metadata values remain on device
 ## Parameters
 
 `B` is the number of speculative rows, `T` the flattened token count, `P` the
-page count, `Q` the window capacity, `HK/HV` the local query-key/value head
+page count, `Q` the query window capacity, `C` the replay capacity, `HK/HV` the local query-key/value head
 counts, and `K/V` the key/value widths.
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
@@ -62,10 +81,12 @@ counts, and `K/V` the key/value widths.
 | `q`, `k` | Input | Query and key, each `[1, T, HK, K]` | BF16 in the NPU tests, converted to FP32 in the kernel | ND with inner strides `(K, 1)` |
 | `v` | Input | Values `[1, T, HV, V]` | BF16 in the NPU tests, converted to FP32 in the kernel | ND with inner strides `(V, 1)` |
 | `checkpoint_state` | Input | Persistent state `[P, HV, V, K]`, read during verification | FP32 or BF16 | Paged ND with explicit strides |
-| `replay_cache` | Output | Caller-supplied buffer `[P, HV, Q, V + K + 1]`, written for valid pages and tokens | FP32 | Paged ND with explicit strides |
+| `replay_cache` | Input/Output | Caller-supplied buffer `[P, HV, C, V + K + 1]`; deferred verification reads the accepted prefix and appends candidates | FP32 | Paged ND with explicit strides |
+| `pending_lens` | Input | Optional accepted record counts `[P]`, indexed by source page; default `None` selects immediate verification | INT32 or INT64 | Strided 1D; may be a view of page headers |
 | `query_start_loc` | Input | Cumulative token offsets `[B + 1]` | INT32 or INT64 | Strided 1D |
 | `state_indices` | Input | Source page IDs `[B]`. Nonpositive IDs select inactive rows | INT32 or INT64 | Strided 1D |
 | `spec_query_len` | Attribute | Window capacity `Q` | Python int | Positive scalar |
+| `replay_capacity` | Attribute | Record capacity `C >= Q`; default `None` uses `Q` | Python int or `None` | Scalar / N/A |
 | `scale` | Attribute | Query scale. Default `None` selects `K**-0.5` | Python float or `None` | Scalar / N/A |
 | `softplus_beta` | Attribute | Positive softplus beta, default `1.0` | Python float | Scalar |
 | `softplus_threshold` | Attribute | Threshold for the softplus linear branch, default `20.0` | Python float | Scalar |
@@ -82,7 +103,7 @@ For each page, head and token, the FP32 replay record is:
 
 Only the first value tile writes key and decay; value tiles write disjoint
 correction slices. No full `[V, K]` state is stored per speculative token.
-Replay payload per page is `4 * HV * Q * (V + K + 1)` bytes, excluding checkpoint,
+Replay payload per page is `4 * HV * C * (V + K + 1)` bytes, excluding checkpoint,
 convolution, outputs and metadata. This is a storage formula, not measured memory.
 
 ## Constraints
@@ -92,6 +113,13 @@ convolution, outputs and metadata. This is a storage formula, not measured memor
 - Query offsets start at zero, end at `T`, and are nondecreasing. Every request
   span is at most `Q`, the aggregate capacity is `T <= B * Q`, and positive
   page IDs must be in range.
+- Deferred counts satisfy `0 <= pending_lens[p] <= C - Q`. Invalid counts
+  trigger a device assertion when Triton debugging is enabled; the guarded
+  path otherwise produces NaN outputs without accessing records. Count values
+  stay on device and do not create JIT variants. The mode, capacity, and
+  physical strides are compile-time specialization inputs.
+- Live rows must have unique positive destination pages, and pending metadata
+  must remain stable until every value/head tile finishes verification.
 - A nonempty query on a null page produces zero output and leaves replay
   unchanged. Empty verification returns its output buffer without launching.
 - Finish verification before commit consumes records for the same checkpoint
@@ -146,6 +174,13 @@ The checker records per-comparison metrics as `accuracy/<label>` JUnit propertie
 The 23 parameterized cases include Qwen3.6-35B-A3B TP4 (`HK/HV=4/8`, `Q=5`)
 and Qwen3.8-27B TP2 (`HK/HV=8/24`, `Q=9`), both with `K=V=128`.
 
+The separate [deferred operator suite](../../../../tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_gdn_recoverssm_deferred_npu.py)
+tests successive accepted lengths `3,3,3`, the maximum `6+8` record window,
+repeated one-token acceptance, changing page order under graph replay, ragged
+tiles, header/head padding, and NaN-poisoned rejected tails. It uses the same
+independent FP64 recurrence and accuracy limits. Run this file alongside the
+existing immediate-mode suite. Its NPU results are not included below.
+
 ### Test command
 
 Run from the repository root with the Ascend NPU test stack.
@@ -157,6 +192,9 @@ pytest -sv -o junit_family=xunit1 \
 ```
 
 ### Recorded NPU results
+
+These historical results cover the immediate path, before deferred verification
+was added; they do not establish deferred-mode accuracy or performance.
 
 The JUnit report recorded **6 passed**, **0 failed**, **0 errors**, and **0 skipped** in
 **47.648 s**. The named test container used

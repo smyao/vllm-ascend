@@ -6,6 +6,7 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import validate_gdn_state_replay
 from vllm_ascend.ops.triton.triton_utils import get_ub_size_bytes
 
 RECOVERSSM_COMMIT_HEAD_TILE = 2
@@ -17,6 +18,7 @@ RECOVERSSM_BOUNDARY_COMMIT_UB_MATRICES = 6
 # Reserve tile rows for FP32 vectors and other temporary workspace.
 RECOVERSSM_COMMIT_UB_HEADROOM_ROWS = 2
 RECOVERSSM_VALUE_TILE = 64
+RECOVERSSM_METADATA_TILE = 128
 
 
 @triton.jit
@@ -134,6 +136,10 @@ def _commit_gdn_state_kernel(
 
     commit_len = tl.load(commit_lens_ptr + pid_b)
     if commit_len == 0:
+        return
+    valid_length = (commit_len > 0) & (commit_len <= SPEC_QUERY_LEN)
+    tl.device_assert(valid_length, "GDN RecoverSSM commit length exceeds replay capacity")
+    if not valid_length:
         return
     source_state_idx = tl.load(state_indices_ptr + pid_b * stride_state_indices).to(tl.int64)
     if source_state_idx <= null_block_id:
@@ -294,6 +300,10 @@ def _commit_gdn_state_grouped_kernel(
     commit_len = tl.load(commit_lens_ptr + pid_b)
     if commit_len == 0:
         return
+    valid_length = (commit_len > 0) & (commit_len <= SPEC_QUERY_LEN)
+    tl.device_assert(valid_length, "GDN RecoverSSM commit length exceeds replay capacity")
+    if not valid_length:
+        return
     source_state_idx = tl.load(state_indices_ptr + pid_b * stride_state_indices).to(tl.int64)
     if source_state_idx <= null_block_id:
         return
@@ -402,8 +412,20 @@ def gdn_recoverssm_commit(
     *,
     spec_query_len: int,
     align_mode: bool,
+    replay_capacity: int | None = None,
 ) -> None:
-    """Reconstruct accepted checkpoints using a prepared commit plan."""
+    """Reconstruct accepted checkpoints using a prepared commit plan.
+
+    Deferred recovery lengths include both prior accepted records and this
+    step's accepted prefix. ``replay_capacity`` bounds those lengths without
+    changing the current speculative query window. Zero flush lengths skip
+    checkpoint reads and writes; metadata publication remains caller-owned.
+    """
+    capacity = spec_query_len if replay_capacity is None else replay_capacity
+    if spec_query_len < 1 or capacity < spec_query_len:
+        raise ValueError("GDN RecoverSSM replay capacity must cover the speculative window")
+    if replay.ndim != 4 or replay.shape[2] != capacity:
+        raise ValueError("GDN RecoverSSM replay has incompatible capacity")
     batch = state_indices.numel()
     num_layers = state_commit_cache_address_stride_table.shape[2]
     _, hv, dv, dk = state.shape
@@ -466,8 +488,206 @@ def gdn_recoverssm_commit(
         BV=block_v,
         NUM_HEADS=hv,
         ALIGN_MODE=align_mode,
-        SPEC_QUERY_LEN=spec_query_len,
+        SPEC_QUERY_LEN=capacity,
         num_warps=4,
         enable_fp_fusion=False,
         **options,
+    )
+
+
+@triton.jit
+def _materialize_gdn_pending_state_kernel(
+    state_ptr,
+    replay_ptr,
+    pending_lens_ptr,
+    state_indices_ptr,
+    has_initial_state_ptr,
+    state_strides: tl.constexpr,
+    replay_strides: tl.constexpr,
+    stride_pending_lens: tl.constexpr,
+    stride_state_indices: tl.constexpr,
+    stride_has_initial_state: tl.constexpr,
+    HAS_INITIAL_STATE_MASK: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    MAX_PENDING: tl.constexpr,
+):
+    pid_v, pid_h, pid_b = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    page = tl.load(state_indices_ptr + pid_b * stride_state_indices).to(tl.int64)
+    if page <= 0:
+        return
+    if HAS_INITIAL_STATE_MASK:
+        if not tl.load(has_initial_state_ptr + pid_b * stride_has_initial_state):
+            return
+    count = tl.load(pending_lens_ptr + page * stride_pending_lens)
+    valid_count = (count >= 0) & (count <= MAX_PENDING)
+    tl.device_assert(valid_count, "GDN RecoverSSM invalid pending length during materialization")
+    if count == 0:
+        return
+    offs_k = tl.arange(0, BK)
+    offs_v = pid_v * BV + tl.arange(0, BV)
+    mask_k = offs_k < K
+    mask_v = offs_v < V
+    state_ptrs = (
+        state_ptr
+        + page * state_strides[0]
+        + pid_h * state_strides[1]
+        + offs_v[:, None] * state_strides[2]
+        + offs_k[None, :] * state_strides[3]
+    )
+    mask_state = mask_v[:, None] & mask_k[None, :]
+    if not valid_count:
+        # The following metadata reset must not hide a corrupt counter by
+        # leaving a plausible stale checkpoint when assertions are disabled.
+        tl.store(state_ptrs, float("nan"), mask_state)
+        return
+    count = count.to(tl.int32)
+    correction_sum = tl.zeros([BV, BK], tl.float32)
+    decay_product = tl.full([BK], 1.0, tl.float32)
+    records = replay_ptr + page * replay_strides[0] + pid_h * replay_strides[1]
+    for offset in range(count):
+        correction, normalized_k, decay = _load_gdn_commit_record(
+            records + (count - offset - 1) * replay_strides[2],
+            offs_k,
+            offs_v,
+            mask_k,
+            mask_v,
+            replay_strides[3],
+            K,
+            V,
+        )
+        weighted_k = normalized_k * decay_product
+        correction_sum = tl.fma(correction[:, None], weighted_k[None, :], correction_sum)
+        decay_product *= decay
+    initial = tl.load(state_ptrs, mask_state, 0.0)
+    result = initial * decay_product[None, :] + correction_sum
+    tl.store(state_ptrs, result, mask_state)
+
+
+@triton.jit(do_not_specialize=["num_rows"])
+def _clear_gdn_pending_lens_kernel(
+    pending_lens_ptr,
+    state_indices_ptr,
+    valid_offsets_ptr,
+    num_rows,
+    stride_pending_lens: tl.constexpr,
+    stride_state_indices: tl.constexpr,
+    stride_valid_offsets: tl.constexpr,
+    HAS_VALID_OFFSETS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    pages = tl.load(state_indices_ptr + rows * stride_state_indices, rows < num_rows, 0).to(tl.int64)
+    active = (rows < num_rows) & (pages > 0)
+    if HAS_VALID_OFFSETS:
+        offsets = tl.load(valid_offsets_ptr + rows * stride_valid_offsets, rows < num_rows, 0)
+        active &= offsets > 0
+    ptrs = pending_lens_ptr + pages * stride_pending_lens
+    tl.store(ptrs, 0, active)
+
+
+def materialize_gdn_pending_state(
+    checkpoints: torch.Tensor,
+    replay_state: torch.Tensor,
+    pending_lens: torch.Tensor,
+    state_indices: torch.Tensor,
+    *,
+    spec_query_len: int,
+    replay_capacity: int,
+    has_initial_state: torch.Tensor | None = None,
+) -> None:
+    """Flush deferred pages before a path that requires materialized states.
+
+    Positive page indices must be unique and in range. Both launches use
+    caller-owned tensors directly, preserving graph addresses without a device
+    address table allocation. Count publication follows all checkpoint writes.
+    A false ``has_initial_state`` entry skips checkpoint and record reads for a
+    fresh/reused page, but still clears its header for the incoming prefill.
+    """
+    if checkpoints.ndim != 4:
+        raise ValueError("GDN RecoverSSM checkpoint has incompatible shape")
+    pages, hv, dv, dk = checkpoints.shape
+    validate_gdn_state_replay(checkpoints, replay_state, hv, dv, dk, spec_query_len, replay_capacity)
+    if checkpoints.dtype != torch.float32:
+        raise ValueError("Deferred GDN RecoverSSM requires FP32 checkpoints")
+    if pending_lens.shape != (pages,) or pending_lens.dtype not in (torch.int32, torch.int64):
+        raise ValueError("GDN RecoverSSM pending lengths must be an integer vector indexed by page")
+    if state_indices.ndim != 1 or state_indices.dtype not in (torch.int32, torch.int64):
+        raise ValueError("GDN RecoverSSM state indices must be an integer vector")
+    if pending_lens.stride(0) < 1 or state_indices.stride(0) < 1:
+        raise ValueError("GDN RecoverSSM page metadata must have positive strides")
+    if pending_lens.device != checkpoints.device or state_indices.device != checkpoints.device:
+        raise ValueError("GDN RecoverSSM page metadata must share the cache device")
+    rows = state_indices.numel()
+    if has_initial_state is not None:
+        if has_initial_state.shape != (rows,) or has_initial_state.dtype != torch.bool:
+            raise ValueError("GDN RecoverSSM initial-state mask must be a boolean vector indexed by row")
+        if has_initial_state.device != checkpoints.device or has_initial_state.stride(0) < 1:
+            raise ValueError("GDN RecoverSSM initial-state mask must share the cache device and have a positive stride")
+    if rows == 0:
+        return
+    block_v = min(triton.next_power_of_2(dv), RECOVERSSM_VALUE_TILE)
+    max_pending = replay_capacity - spec_query_len
+    _materialize_gdn_pending_state_kernel[(triton.cdiv(dv, block_v), hv, rows)](
+        state_ptr=checkpoints,
+        replay_ptr=replay_state,
+        pending_lens_ptr=pending_lens,
+        state_indices_ptr=state_indices,
+        has_initial_state_ptr=has_initial_state,
+        state_strides=checkpoints.stride(),
+        replay_strides=replay_state.stride(),
+        stride_pending_lens=pending_lens.stride(0),
+        stride_state_indices=state_indices.stride(0),
+        stride_has_initial_state=has_initial_state.stride(0) if has_initial_state is not None else 0,
+        HAS_INITIAL_STATE_MASK=has_initial_state is not None,
+        K=dk,
+        V=dv,
+        BK=triton.next_power_of_2(dk),
+        BV=block_v,
+        MAX_PENDING=max_pending,
+        num_warps=4,
+        enable_fp_fusion=False,
+    )
+    reset_gdn_pending_state(pending_lens, state_indices)
+
+
+def reset_gdn_pending_state(
+    pending_lens: torch.Tensor,
+    state_indices: torch.Tensor,
+    *,
+    valid_offsets: torch.Tensor | None = None,
+) -> None:
+    """Clear selected page headers after checkpoint writes have completed.
+
+    Positive page indices must be in range; null and padded rows are ignored.
+    The caller keeps this launch ordered after all writers to the same pages.
+    Optional checkpoint-export offsets restrict resets to positive offsets.
+    """
+    if pending_lens.ndim != 1 or pending_lens.dtype not in (torch.int32, torch.int64):
+        raise ValueError("GDN RecoverSSM pending lengths must be an integer vector indexed by page")
+    if state_indices.ndim != 1 or state_indices.dtype not in (torch.int32, torch.int64):
+        raise ValueError("GDN RecoverSSM state indices must be an integer vector")
+    if pending_lens.device != state_indices.device or pending_lens.stride(0) < 1 or state_indices.stride(0) < 1:
+        raise ValueError("GDN RecoverSSM page metadata must share a device and have positive strides")
+    rows = state_indices.numel()
+    if valid_offsets is not None:
+        if valid_offsets.shape != (rows,) or valid_offsets.dtype not in (torch.int32, torch.int64):
+            raise ValueError("GDN RecoverSSM checkpoint offsets must be an integer vector indexed by row")
+        if valid_offsets.device != pending_lens.device or valid_offsets.stride(0) < 1:
+            raise ValueError("GDN RecoverSSM checkpoint offsets must share the cache device and have a positive stride")
+    if rows == 0:
+        return
+    _clear_gdn_pending_lens_kernel[(triton.cdiv(rows, RECOVERSSM_METADATA_TILE),)](
+        pending_lens_ptr=pending_lens,
+        state_indices_ptr=state_indices,
+        valid_offsets_ptr=valid_offsets,
+        num_rows=rows,
+        stride_pending_lens=pending_lens.stride(0),
+        stride_state_indices=state_indices.stride(0),
+        stride_valid_offsets=valid_offsets.stride(0) if valid_offsets is not None else 0,
+        HAS_VALID_OFFSETS=valid_offsets is not None,
+        BLOCK=RECOVERSSM_METADATA_TILE,
+        num_warps=4,
     )

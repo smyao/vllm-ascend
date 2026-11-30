@@ -9,6 +9,8 @@ from typing import Any
 import torch
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 
+from vllm_ascend.models.gdn_replay_layout import GDNReplayLayout
+from vllm_ascend.models.qwen_gdn_recoverssm import gdn_replay_layout_from_config, use_gdn_deferred_flush
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_commit import gdn_recoverssm_commit
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import validate_gdn_state_replay
 from vllm_ascend.ops.triton.mamba.compact_conv_state import compact_conv_state
@@ -38,12 +40,21 @@ class GDNRecoverSSMLayerCache:
     replay_base_addr: int
     replay_block_stride: int
     num_key_heads: int
+    replay_layout: GDNReplayLayout | None = None
+    pending_lens: torch.Tensor | None = None
 
     @classmethod
     def from_layer(cls, layer: Any) -> "GDNRecoverSSMLayerCache":
         if len(layer.kv_cache) != GDN_PAGE_COUNT:
             raise ValueError("GDN RecoverSSM requires conv, checkpoint and replay views")
         conv, checkpoint, replay = layer.kv_cache
+        replay_layout = getattr(layer, "_gdn_replay_layout", None)
+        config = getattr(layer, "vllm_config", None)
+        if replay_layout is None and config is not None and use_gdn_deferred_flush(config):
+            replay_layout = gdn_replay_layout_from_config(config)
+        pending_lens = None
+        if replay_layout is not None:
+            pending_lens, replay = replay_layout.unpack(replay)
         if not is_conv_state_dim_first():
             conv = conv.transpose(-1, -2)
         return cls(
@@ -59,6 +70,8 @@ class GDNRecoverSSMLayerCache:
             replay_base_addr=replay.data_ptr(),
             replay_block_stride=replay.stride(0),
             num_key_heads=layer.num_k_heads // layer.tp_size,
+            replay_layout=replay_layout,
+            pending_lens=pending_lens,
         )
 
     def state_pages(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -108,6 +121,17 @@ def _create_conv_cache_address_stride_table(
     ).T.contiguous()
 
 
+def _create_pending_cache_address_stride_table(
+    layer_caches: tuple[GDNRecoverSSMLayerCache, ...],
+) -> torch.Tensor:
+    """Describe each layer's page-local counter for commit finalization."""
+    return torch.tensor(
+        [[cache.pending_lens.data_ptr(), cache.pending_lens.stride(0)] for cache in layer_caches],
+        dtype=torch.int64,
+        device=layer_caches[0].checkpoint.device,
+    ).T.contiguous()
+
+
 def _get_shared_conv_dim_stride(
     layer_caches: tuple[GDNRecoverSSMLayerCache, ...],
 ) -> int | None:
@@ -128,9 +152,14 @@ class GDNRecoverSSMCommitPlan:
     final_state_indices: torch.Tensor
     boundary_state_indices: torch.Tensor
     boundary_recovery_lens: torch.Tensor
+    flush_lens: torch.Tensor | None = None
+    next_pending_lens: torch.Tensor | None = None
+    state_boundary_recovery_lens: torch.Tensor | None = None
 
     @classmethod
-    def allocate(cls, max_num_reqs: int, device: torch.device) -> "GDNRecoverSSMCommitPlan":
+    def allocate(
+        cls, max_num_reqs: int, device: torch.device, *, defer_flush: bool = False
+    ) -> "GDNRecoverSSMCommitPlan":
         # Allocate one reusable contiguous buffer for six per-request plan
         # arrays: commit length, non-boundary/boundary commit lengths, final and
         # boundary state indices, and boundary recovery length. The row slices
@@ -152,7 +181,9 @@ class GDNRecoverSSMCommitPlan:
         #                                      ├───────────┼───────────┼───────────┼───────────┤
         # storage[5] boundary_recovery_lens    │           │           │           │           │
         #                                      └───────────┴───────────┴───────────┴───────────┘
-        storage = torch.empty((6, max_num_reqs), dtype=torch.int32, device=device)
+        # Deferred SSM recovery needs cumulative flush/boundary lengths and
+        # the next pending count. Convolution still uses this round's lengths.
+        storage = torch.empty((9 if defer_flush else 6, max_num_reqs), dtype=torch.int32, device=device)
         return cls(
             commit_lens=storage[0],
             state_commit_lens=storage[1],
@@ -160,6 +191,9 @@ class GDNRecoverSSMCommitPlan:
             final_state_indices=storage[3],
             boundary_state_indices=storage[4],
             boundary_recovery_lens=storage[5],
+            flush_lens=storage[6] if defer_flush else None,
+            next_pending_lens=storage[7] if defer_flush else None,
+            state_boundary_recovery_lens=storage[8] if defer_flush else None,
         )
 
     @property
@@ -176,7 +210,23 @@ def _validate_layer_caches(
         raise ValueError("GDN RecoverSSM checkpoint must have four dimensions")
     blocks, num_value_heads, value_dim, key_dim = reference.checkpoint.shape
     for cache in layer_caches:
-        validate_gdn_state_replay(cache.checkpoint, cache.replay, num_value_heads, value_dim, key_dim, spec_query_len)
+        if cache.replay_layout != reference.replay_layout:
+            raise ValueError("GDN RecoverSSM layers must share the replay policy and geometry")
+        layout = cache.replay_layout
+        if layout is not None:
+            if layout.query_len != spec_query_len:
+                raise ValueError("Deferred GDN replay layout must match the speculative window")
+            if cache.checkpoint.dtype != torch.float32:
+                raise ValueError("Deferred GDN replay requires FP32 checkpoints")
+        validate_gdn_state_replay(
+            cache.checkpoint,
+            cache.replay,
+            num_value_heads,
+            value_dim,
+            key_dim,
+            spec_query_len,
+            replay_capacity=layout.capacity if layout is not None else None,
+        )
         if cache.num_key_heads != reference.num_key_heads:
             raise ValueError("GDN RecoverSSM layers must share key head geometry")
     num_key_heads = reference.num_key_heads
@@ -234,6 +284,9 @@ class GDNRecoverSSMCommitContext:
     # Device-side int64 table [2, 2, num_layers]: checkpoint/replay,
     # base address/block stride in elements, layer index.
     _state_commit_cache_address_stride_table: torch.Tensor = field(repr=False)
+    # [2, num_layers] of (pending_len base address, page stride), allocated
+    # only for the deferred policy and consumed after all SSM reads finish.
+    _pending_cache_address_stride_table: torch.Tensor | None = field(default=None, repr=False)
 
     @classmethod
     def create(
@@ -248,17 +301,44 @@ class GDNRecoverSSMCommitContext:
             raise ValueError("GDN RecoverSSM requires layers and positive capacities")
         layer_caches = tuple(GDNRecoverSSMLayerCache.from_layer(layer) for layer in layers)
         history_len = _validate_layer_caches(layer_caches, spec_query_len)
+        defer_flush = layer_caches[0].replay_layout is not None
         device = layer_caches[0].checkpoint.device
         if device.type == "npu":
             init_device_properties_triton()
         return cls(
             layer_caches=layer_caches,
-            commit_plan=GDNRecoverSSMCommitPlan.allocate(max_num_reqs, device),
+            commit_plan=GDNRecoverSSMCommitPlan.allocate(max_num_reqs, device, defer_flush=defer_flush),
             spec_query_len=spec_query_len,
             conv_history_len=history_len,
             conv_shared_dim_stride=_get_shared_conv_dim_stride(layer_caches),
             _conv_cache_address_stride_table=_create_conv_cache_address_stride_table(layer_caches),
             _state_commit_cache_address_stride_table=_create_state_commit_cache_address_stride_table(layer_caches),
+            _pending_cache_address_stride_table=(
+                _create_pending_cache_address_stride_table(layer_caches) if defer_flush else None
+            ),
+        )
+
+    @property
+    def defer_flush(self) -> bool:
+        return self.layer_caches[0].replay_layout is not None
+
+    def _commit_state(self, state_indices: torch.Tensor, *, align_mode: bool) -> None:
+        """Recover SSM state before publishing deferred metadata."""
+        reference = self.layer_caches[0]
+        layout = reference.replay_layout
+        plan = self.commit_plan
+        gdn_recoverssm_commit(
+            reference.checkpoint,
+            reference.replay,
+            self._state_commit_cache_address_stride_table,
+            state_indices,
+            plan.flush_lens if layout is not None else plan.commit_lens,
+            plan.final_state_indices,
+            plan.boundary_state_indices,
+            plan.state_boundary_recovery_lens if layout is not None else plan.boundary_recovery_lens,
+            spec_query_len=self.spec_query_len,
+            align_mode=align_mode,
+            **({"replay_capacity": layout.capacity} if layout is not None else {}),
         )
 
     def commit(
@@ -273,6 +353,8 @@ class GDNRecoverSSMCommitContext:
         commit_conv: bool = True,
     ) -> None:
         """Commit each request's accepted prefix into every bound GDN layer."""
+        if self.defer_flush and not commit_conv:
+            raise ValueError("Deferred GDN replay requires convolution finalization to publish pending lengths")
         align_mode = block_table is not None
         if block_table is not None:
             if num_computed_tokens is None or mamba_block_size is None:
@@ -307,6 +389,7 @@ class GDNRecoverSSMCommitContext:
             return
 
         plan = self.commit_plan
+        layout = reference.replay_layout
         # 1. Resolve accepted lengths and both destinations once per request.
         prepare_commit_plan(
             num_accepted_tokens,
@@ -324,8 +407,23 @@ class GDNRecoverSSMCommitContext:
             block_table=block_table,
             num_computed_tokens=num_computed_tokens,
             mamba_block_size=mamba_block_size,
+            **(
+                {
+                    "pending_lens": reference.pending_lens,
+                    "flush_lens": plan.flush_lens,
+                    "next_pending_lens": plan.next_pending_lens,
+                    "state_boundary_recovery_lens": plan.state_boundary_recovery_lens,
+                    "flush_threshold": layout.flush_threshold,
+                }
+                if layout is not None
+                else {}
+            ),
         )
-        # 2. Copy final and optional boundary convolution histories.
+        # Deferred SSM recovery must finish before finalization publishes the
+        # new count; boundary and source pages can alias each other.
+        if self.defer_flush:
+            self._commit_state(state_indices, align_mode=align_mode)
+        # Copy this round's final and optional boundary convolution histories.
         if commit_conv:
             compact_conv_state(
                 reference.conv,
@@ -342,17 +440,15 @@ class GDNRecoverSSMCommitContext:
                 align_mode=align_mode,
                 dim_stride=self.conv_shared_dim_stride,
                 null_block_id=0,
+                **(
+                    {
+                        "pending_base_addrs": self._pending_cache_address_stride_table[0],
+                        "pending_block_strides": self._pending_cache_address_stride_table[1],
+                        "next_pending_lens": plan.next_pending_lens,
+                    }
+                    if self.defer_flush
+                    else {}
+                ),
             )
-        # 3. Compose accepted records backwards, then merge the checkpoint.
-        gdn_recoverssm_commit(
-            reference.checkpoint,
-            reference.replay,
-            self._state_commit_cache_address_stride_table,
-            state_indices,
-            plan.commit_lens,
-            plan.final_state_indices,
-            plan.boundary_state_indices,
-            plan.boundary_recovery_lens,
-            spec_query_len=self.spec_query_len,
-            align_mode=align_mode,
-        )
+        if not self.defer_flush:
+            self._commit_state(state_indices, align_mode=align_mode)

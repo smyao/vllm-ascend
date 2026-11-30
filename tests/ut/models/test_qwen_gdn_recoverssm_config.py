@@ -340,3 +340,45 @@ def test_unsupported_architecture_keeps_base_descriptors():
     config.model_config.hf_config = NS(architectures=["CustomQwenForCausalLM"])
     assert helpers["gdn_mamba_state_shape_from_config"](config) == base_shapes(config)
     assert helpers["gdn_mamba_state_dtype_from_config"](config) == (torch.bfloat16, torch.bfloat16)
+
+
+def test_deferred_qwen27b_descriptor_and_opt_out():
+    from vllm_ascend.attention.gdn import AscendGatedDeltaNetAttention
+
+    config = make_config()
+    config.parallel_config.tensor_parallel_size = 2
+    config.speculative_config.num_speculative_tokens = 7
+    config.model_config.hf_text_config.linear_num_value_heads = 48
+    config.model_config.hf_text_config.mamba_ssm_dtype = "float32"
+    config.additional_config = {"replayssm_config": {"defer_flush": True}}
+    helpers["validate_qwen_gdn_recoverssm"](config)
+    assert helpers["use_gdn_deferred_flush"](config)
+    assert helpers["gdn_mamba_state_shape_from_config"](config) == (*base_shapes(config), (86408,))
+    assert helpers["gdn_mamba_state_dtype_from_config"](config) == (torch.bfloat16, torch.float32, torch.float32)
+    layer = NS(
+        vllm_config=config,
+        use_gdn_recoverssm=True,
+        tp_size=2,
+        num_k_heads=16,
+        num_v_heads=48,
+        head_k_dim=128,
+        head_v_dim=128,
+        conv_kernel_size=4,
+        num_spec=7,
+    )
+    assert AscendGatedDeltaNetAttention.get_state_shape(layer) == helpers["gdn_mamba_state_shape_from_config"](config)
+    assert AscendGatedDeltaNetAttention.get_state_dtype(layer) == helpers["gdn_mamba_state_dtype_from_config"](config)
+
+    config.additional_config["replayssm_config"]["defer_flush"] = False
+    assert not helpers["use_gdn_deferred_flush"](config)
+    assert helpers["gdn_mamba_state_shape_from_config"](config) == (*base_shapes(config), (24, 8, 257))
+
+
+@pytest.mark.parametrize("ssm_dtype,hf_dtype", [("bfloat16", "float32"), ("auto", "bfloat16"), ("auto", None)])
+def test_deferred_flush_requires_resolved_fp32_checkpoint(ssm_dtype, hf_dtype):
+    config = make_config()
+    config.cache_config.mamba_ssm_cache_dtype = ssm_dtype
+    config.model_config.hf_text_config.mamba_ssm_dtype = hf_dtype
+    config.additional_config = {"replayssm_config": {"defer_flush": True}}
+    with pytest.raises(ValueError, match="requires FP32 SSM"):
+        helpers["validate_qwen_gdn_recoverssm"](config)

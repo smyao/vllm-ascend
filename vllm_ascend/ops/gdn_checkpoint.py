@@ -7,6 +7,7 @@ from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule_checkpoint
+from vllm_ascend.ops.triton.gdn.gdn_recoverssm_commit import reset_gdn_pending_state
 
 GDN_CHECKPOINT_ALIGNMENT = 64
 
@@ -109,4 +110,15 @@ def run_gdn_checkpoint_prefill(layer, metadata, raw_qkv, q, k, v, g, beta, initi
             recurrent_state=layer.kv_cache[1],
             cu_seqlens=cu_seqlens,
         )
+        replay_layout = getattr(layer, "_gdn_replay_layout", None)
+        if replay_layout is not None:
+            # Internal prefix checkpoints are complete states. Recycled pages
+            # can still contain an earlier request's pending record count;
+            # clear only the destinations the exporter actually wrote.
+            pending_lens, _ = replay_layout.unpack(layer.kv_cache[2])
+            reset_gdn_pending_state(
+                pending_lens,
+                checkpoint.state_indices,
+                valid_offsets=checkpoint.checkpoint_offsets,
+            )
     return output, final_state.transpose(-1, -2).contiguous()
