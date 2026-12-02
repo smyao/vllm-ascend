@@ -59,7 +59,10 @@ from vllm_ascend.ops.gdn_checkpoint import ensure_gdn_checkpoint_workspace, run_
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
-from vllm_ascend.ops.triton.gdn.gdn_recoverssm_commit import materialize_gdn_pending_state
+from vllm_ascend.ops.triton.gdn.gdn_recoverssm_commit import (
+    gather_gdn_pending_state,
+    materialize_gdn_pending_state,
+)
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_verify import gdn_recoverssm_verify
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen, extract_last_width
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
@@ -967,19 +970,22 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             assert prefill_has_initial_state is not None
             assert g_non_spec is not None
             assert beta_non_spec is not None
+            # Restore pending records directly into the initial-state gather.
+            # The cache/header remain unchanged until the final scatter, which
+            # publishes a complete prefill checkpoint and clears its count in
+            # the same launch. Fresh pages never read stale replay headers.
+            gather_prefill_state = gather_ssm_states
+            gather_prefill_kwargs = {}
+            scatter_prefill_kwargs = {}
             if replay_layout is not None:
-                # Fresh/recycled pages can contain arbitrary old headers. Only
-                # restore rows with an initial state, then reset every selected
-                # header before prefill overwrites its final checkpoint.
-                materialize_gdn_pending_state(
-                    ssm_state,
-                    replay_state,
-                    pending_lens,
-                    prefill_state_indices,
-                    spec_query_len=self.num_spec + 1,
-                    replay_capacity=replay_layout.capacity,
-                    has_initial_state=prefill_has_initial_state,
-                )
+                gather_prefill_state = gather_gdn_pending_state
+                gather_prefill_kwargs = {
+                    "replay_state": replay_state,
+                    "pending_lens": pending_lens,
+                    "spec_query_len": self.num_spec + 1,
+                    "replay_capacity": replay_layout.capacity,
+                }
+                scatter_prefill_kwargs = {"pending_lens": pending_lens}
             if split_non_spec:
                 if not split_conv:
                     query_non_spec = query_non_spec[:, num_decode_tokens:]
@@ -1016,7 +1022,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             # Keep the same numerical recurrence on cold requests and
             # cache-hit tails, even when the tail creates no new checkpoint.
             if use_checkpoint_prefill:
-                initial_state = gather_ssm_states(ssm_state, prefill_state_indices, prefill_has_initial_state)
+                initial_state = gather_prefill_state(
+                    ssm_state, prefill_state_indices, prefill_has_initial_state, **gather_prefill_kwargs
+                )
                 core_attn_out_non_spec, last_recurrent_state = run_gdn_checkpoint_prefill(
                     self,
                     attn_metadata,
@@ -1028,12 +1036,18 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     beta_non_spec,
                     initial_state,
                 )
-                scatter_ssm_states_(ssm_state, prefill_state_indices, last_recurrent_state.to(ssm_state.dtype))
+                scatter_ssm_states_(
+                    ssm_state,
+                    prefill_state_indices,
+                    last_recurrent_state.to(ssm_state.dtype),
+                    **scatter_prefill_kwargs,
+                )
             elif fla_gdn_prefill_op is not None:
-                initial_state = gather_ssm_states(
+                initial_state = gather_prefill_state(
                     ssm_state,
                     prefill_state_indices,
                     prefill_has_initial_state,
+                    **gather_prefill_kwargs,
                 )
                 # The A5 chunk32 kernel applies sigmoid internally: pass raw b,
                 # while decode and other prefill routes keep the processed beta.
@@ -1061,16 +1075,18 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     ssm_state,
                     prefill_state_indices,
                     last_recurrent_state.to(ssm_state.dtype).contiguous(),
+                    **scatter_prefill_kwargs,
                 )
             elif use_fused_chunk:
                 # Gather only the selected rows. Generic advanced indexing first
                 # materializes the complete cache when ssm_state has a padded
                 # batch stride under the hybrid KV-cache manager.
-                initial_state = gather_ssm_states(
+                initial_state = gather_prefill_state(
                     ssm_state,
                     prefill_state_indices,
                     prefill_has_initial_state,
                     output_dtype=torch.bfloat16,
+                    **gather_prefill_kwargs,
                 )
                 core_attn_out_non_spec, last_recurrent_state = (
                     AscendGatedDeltaNetAttention._chunk_gated_delta_rule_fused(
@@ -1088,18 +1104,22 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                     ssm_state,
                     prefill_state_indices,
                     last_recurrent_state,
+                    **scatter_prefill_kwargs,
                 )
             else:
                 # Under the hybrid KV-cache manager the state cache is a view
                 # over padded physical pages, so ``ssm_state[indices]`` would
                 # first copy the entire cache on NPU. Gather only the selected
-                # rows there; a packed contiguous cache keeps the plain index.
-                padded_state = ssm_state.stride(0) != ssm_state[0].numel()
+                # rows there. Deferred replay also needs gather/scatter to
+                # reconstruct pending state and clear the final page header.
+                # Other packed contiguous caches keep the plain index.
+                padded_state = replay_layout is not None or ssm_state.stride(0) != ssm_state[0].numel()
                 if padded_state:
-                    initial_state = gather_ssm_states(
+                    initial_state = gather_prefill_state(
                         ssm_state,
                         prefill_state_indices,
                         prefill_has_initial_state,
+                        **gather_prefill_kwargs,
                     )
                 else:
                     initial_state = ssm_state[prefill_state_indices]
@@ -1119,7 +1139,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 )
                 final_state = last_recurrent_state.transpose(-1, -2).contiguous().to(ssm_state.dtype)
                 if padded_state:
-                    scatter_ssm_states_(ssm_state, prefill_state_indices, final_state)
+                    scatter_ssm_states_(ssm_state, prefill_state_indices, final_state, **scatter_prefill_kwargs)
                 else:
                     ssm_state[prefill_state_indices] = final_state
             if split_non_spec:

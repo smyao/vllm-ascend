@@ -87,11 +87,48 @@ layer count. The wrapper returns `None` after scheduling the in-place update.
   metadata addresses stable during execution and graph replay, and initialize
   the Triton device properties before capture. Autograd is N/A.
 
-### Materialization before prefill or ordinary decode
+### Gather before prefill
+
+`gather_gdn_pending_state(checkpoints, state_indices, has_initial_state, *,
+replay_state, pending_lens, spec_query_len, replay_capacity, output_dtype=None)`
+returns a contiguous `[rows, HV, V, K]` tensor in one kernel launch. It reads the
+selected FP32 checkpoints and reconstructs their accepted prefixes directly
+into the gathered output. Checkpoints, replay records, and pending headers are
+read-only. The caller writes final prefill checkpoints and resets their headers
+after prefill finishes.
+
+The wrapper accepts the same paged checkpoint/record layouts and strided integer
+page metadata as materialization. `has_initial_state` is a strided boolean vector
+indexed by request row. Fresh rows (`False`) and nonpositive page IDs produce
+zero output without reading checkpoint, header, or records. A zero pending count
+copies the checkpoint directly without reading records. Repeated page IDs are
+allowed because this operation does not modify source pages. Empty batches
+return an empty output without launching a kernel.
+
+The output defaults to FP32; BF16 is also supported. Nonzero pending prefixes use
+the same reverse FP32 reconstruction helper as materialization, with FP fusion
+disabled except for the explicit rank-one FMA. The output cast occurs after the
+FP32 reconstruction, preserving the old materialize-to-FP32 then gather/cast
+order. Counts must be within `[0, C - Q]`. Invalid counts trigger a device
+assertion when enabled; the guarded path otherwise writes NaNs to the affected
+output row without accessing replay records.
+
+Compared with materialize, reset, and gather, this path removes the intermediate
+checkpoint write and reread for rows with pending records. For a local GDN layer
+with `HV=24`, `K=V=128`, FP32 state size is 1.5 MiB, so it avoids 3 MiB of logical
+checkpoint read/write traffic per such row. This is a source-level byte count,
+not an NPU bandwidth or latency measurement. For zero-count or fresh rows, the
+benefit is the removed preparatory launches, not saved full-state traffic.
+Counts stay in device tensors; changes to their values do not introduce JIT
+variants. Geometry, physical strides, and output dtype still specialize the
+kernel. Graph capture allocates the gathered output in the graph's memory pool.
+
+### Materialization for ordinary decode fallback
 
 `materialize_gdn_pending_state(checkpoints, replay_state, pending_lens,
 state_indices, *, spec_query_len, replay_capacity, has_initial_state=None)`
-reconstructs selected FP32 checkpoints in place. Positive page indices must be
+remains available for execution paths requiring in-place FP32 checkpoints.
+Positive page indices must be
 unique and in range. The counts are page-indexed; `has_initial_state`, when
 provided, is a boolean vector indexed by row. False entries skip all checkpoint,
 record, and count reads for fresh pages. A separate kernel then clears every
@@ -164,6 +201,16 @@ also checks 14-record recovery, a boundary before or after the current query
 start, skipped flushes, and forced materialization before a different execution
 path. Run it alongside the immediate-mode commit suite. Its NPU validation is
 pending and is not represented by the historical measurements below.
+
+The same suite tests fused gather in eager mode and graph replay, with
+`HV=24, K=V=128` and ragged shapes. It changes counts among 0, 1, and 6 across
+replays, poisons unused records and fresh-page headers, checks null and repeated
+page IDs, verifies FP32/BF16 output, and asserts that checkpoint/head padding,
+records, and headers remain unchanged. Results are compared both against the
+independent FP64 recurrence using the accuracy criteria above and exactly against
+the old FP32 materialize then cast sequence. The empty-batch case is also covered.
+These added gather cases have not yet produced NPU accuracy or performance
+results.
 
 ### Test command
 

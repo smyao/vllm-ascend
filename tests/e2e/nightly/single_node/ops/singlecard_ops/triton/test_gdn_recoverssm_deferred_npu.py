@@ -15,6 +15,7 @@ from tests.e2e.nightly.single_node.ops.singlecard_ops.triton.gdn_recoverssm_test
     replay_commit,
 )
 from vllm_ascend.ops.triton.gdn.gdn_recoverssm_commit import (  # noqa: E402
+    gather_gdn_pending_state,
     gdn_recoverssm_commit,
     materialize_gdn_pending_state,
     reset_gdn_pending_state,
@@ -223,3 +224,112 @@ def test_reset_exported_checkpoint_headers(npu):
     reset_gdn_pending_state(pending, indices, valid_offsets=offsets)
     torch.testing.assert_close(pending, torch.tensor([999, 3, 0, 5], dtype=torch.int32, device=npu))
     assert torch.all(storage[:, 1:] == -91)
+
+
+@pytest.mark.parametrize("graph_mode", [False, True])
+@pytest.mark.parametrize("hk,hv,key,value", [(2, 6, 33, 47), (8, 24, 128, 128)])
+@pytest.mark.parametrize("output_dtype", [None, torch.bfloat16])
+@torch.inference_mode()
+def test_gather_pending_state_without_cache_writes(npu, record_property, graph_mode, hk, hv, key, value, output_dtype):
+    """Replay graph counts 0/1/6 while preserving padded caches and headers."""
+    pages, rows, capacity = 5, 8, 14
+    state_storage = torch.full((pages, hv, value * key + 16), -5.0, device=npu)
+    state = state_storage[..., :-16].unflatten(-1, (value, key))
+    state.copy_(torch.randn_like(state) * 0.02)
+    state[0].fill_(float("nan"))
+    state[4].fill_(float("nan"))
+    width = value + key + 1
+    replay_storage = torch.full((pages, hv, capacity * width + 2), -7.0, device=npu)
+    replay = replay_storage[..., :-2].unflatten(-1, (capacity, width))
+    replay.fill_(float("nan"))
+    inputs = model_inputs(npu, 18, hk, hv, key, value)
+    _, histories, reference_records = cpu_reference(inputs, state, [0, 6, 12, 18], [1, 2, 3])
+    count_storage = torch.full((pages, 8), -91, dtype=torch.int32, device=npu)
+    pending = count_storage[:, 0]
+    pending.copy_(torch.tensor([999, 0, 1, 6, 999], dtype=torch.int32, device=npu))
+    page_order = [1, 2, 3, 4, 0, -1, 2, 1]
+    index_storage = torch.zeros(rows, 2, dtype=torch.int32, device=npu)
+    indices = index_storage[:, 0]
+    indices.copy_(torch.tensor(page_order, dtype=indices.dtype, device=npu))
+    mask_storage = torch.zeros(rows, 2, dtype=torch.bool, device=npu)
+    initial = mask_storage[:, 0]
+    initial.copy_(torch.tensor([True, True, True, False, True, True, True, True], device=npu))
+    for page, count in enumerate((0, 1, 6), start=1):
+        replay[page, :, :count].copy_(reference_records[page][:, :count])
+
+    def launch():
+        return gather_gdn_pending_state(
+            state,
+            indices,
+            initial,
+            replay_state=replay,
+            pending_lens=pending,
+            spec_query_len=8,
+            replay_capacity=capacity,
+            output_dtype=output_dtype,
+        )
+
+    graph = None
+    captured_output = None
+    if graph_mode:
+        launch()
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            captured_output = launch()
+
+    for step, counts in enumerate(((0, 1, 6), (6, 0, 1), (1, 6, 0))):
+        for page, count in enumerate(counts, start=1):
+            pending[page] = count
+            replay[page].fill_(float("nan"))
+            replay[page, :, :count].copy_(reference_records[page][:, :count])
+        before = [tensor.clone() for tensor in (state_storage, replay_storage, count_storage)]
+        if graph is None:
+            actual = launch()
+        else:
+            graph.replay()
+            actual = captured_output
+        assert actual is not None
+        assert actual.is_contiguous()
+        assert actual.dtype == (torch.float32 if output_dtype is None else output_dtype)
+        expected = torch.zeros(rows, hv, value, key, dtype=torch.float64)
+        for row, page in enumerate(page_order):
+            if 0 < page < 4:
+                expected[row] = histories[page - 1][counts[page - 1]]
+        check_accuracy(actual, expected, record_property, f"gather/step{step}")
+
+        # Also check the exact old FP32 materialize -> output cast sequence.
+        # Unique source indices avoid races in the in-place reference path.
+        materialized = state.clone()
+        materialize_gdn_pending_state(
+            materialized,
+            replay,
+            pending.clone(),
+            torch.tensor([1, 2, 3], dtype=torch.int32, device=npu),
+            spec_query_len=8,
+            replay_capacity=capacity,
+        )
+        old_output = torch.zeros_like(actual)
+        for row, page in enumerate(page_order):
+            if 0 < page < 4:
+                old_output[row].copy_(materialized[page].to(actual.dtype))
+        torch.testing.assert_close(actual, old_output, atol=0, rtol=0)
+        for tensor, original in zip((state_storage, replay_storage, count_storage), before):
+            torch.testing.assert_close(tensor, original, atol=0, rtol=0, equal_nan=True)
+
+
+@torch.inference_mode()
+def test_gather_pending_state_empty_batch(npu):
+    state = torch.empty(2, 2, 4, 4, device=npu)
+    actual = gather_gdn_pending_state(
+        state,
+        torch.empty(0, dtype=torch.int32, device=npu),
+        torch.empty(0, dtype=torch.bool, device=npu),
+        replay_state=torch.empty(2, 2, 14, 9, device=npu),
+        pending_lens=torch.empty(2, dtype=torch.int32, device=npu),
+        spec_query_len=8,
+        replay_capacity=14,
+    )
+    assert actual.shape == (0, 2, 4, 4)
+    assert actual.dtype == torch.float32
+    assert actual.is_contiguous()

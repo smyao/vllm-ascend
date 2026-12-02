@@ -149,3 +149,79 @@ def test_rejects_overlapping_state_rows() -> None:
 
     with pytest.raises(ValueError, match=r"stride\(0\)"):
         gather_ssm_states(state, indices, has_initial_state)
+
+
+@pytest.mark.skipif(
+    get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5),
+    reason="Requires Ascend A2/A3/A5",
+)
+@pytest.mark.parametrize("use_graph", [False, True], ids=["eager", "graph"])
+@pytest.mark.parametrize("pending_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("state_shape", [(2, 1, 513), (24, 128, 128)], ids=["tile-tail", "qwen27b-tp2"])
+def test_scatter_clears_only_selected_nonzero_page_headers(
+    use_graph: bool, pending_dtype: torch.dtype, state_shape: tuple[int, ...]
+) -> None:
+    num_states = 6
+    batch_size = 3
+    row_size = math.prod(state_shape)
+    state_offset = 8
+    header_offset = state_offset + row_size
+    header_elements = 8
+    record_elements = 32
+    page_padding = 18
+    page_elements = header_offset + header_elements + record_elements + page_padding
+    pending_elements = (
+        torch.empty((), dtype=pending_dtype).element_size() // torch.empty((), dtype=torch.float32).element_size()
+    )
+
+    initial = torch.full((num_states, page_elements), -113.0, dtype=torch.float32)
+    initial_states = initial[:, state_offset:header_offset].view(num_states, *state_shape)
+    for page_idx in range(num_states):
+        initial_states[page_idx].fill_(page_idx + 0.25)
+    initial_pending = initial[:, header_offset : header_offset + pending_elements].view(pending_dtype)[:, 0]
+    initial_pending.copy_(torch.arange(1, num_states + 1, dtype=pending_dtype))
+
+    storage = initial.to("npu")
+    state = storage[:, state_offset:header_offset].view(num_states, *state_shape)
+    pending = storage[:, header_offset : header_offset + pending_elements].view(pending_dtype)[:, 0]
+    indices_storage = torch.tensor([[4, -1], [0, -1], [2, -1]], dtype=torch.int64, device="npu")
+    indices = indices_storage[:, 0]
+    source_storage = torch.zeros(batch_size, row_size + 16, dtype=torch.bfloat16, device="npu")
+    source = source_storage[:, :row_size].view(batch_size, *state_shape)
+
+    def scatter():
+        scatter_ssm_states_(state, indices, source, pending_lens=pending)
+
+    graph = None
+    if use_graph:
+        # Compile before capture; each replay must read updated device metadata.
+        scatter()
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            scatter()
+
+    for step, selected_pages in enumerate(((4, 0, 2), (5, 0, 1))):
+        source_cpu = (
+            (torch.arange(batch_size * row_size, dtype=torch.float32) % 31 - 15 + step)
+            .reshape(batch_size, *state_shape)
+            .to(torch.bfloat16)
+        )
+        storage.copy_(initial)
+        source.copy_(source_cpu)
+        indices.copy_(torch.tensor(selected_pages, dtype=indices.dtype))
+        if graph is None:
+            scatter()
+        else:
+            graph.replay()
+
+        expected = initial.clone()
+        expected_states = expected[:, state_offset:header_offset].view(num_states, *state_shape)
+        expected_pending = expected[:, header_offset : header_offset + pending_elements].view(pending_dtype)[:, 0]
+        for row, page_idx in enumerate(selected_pages):
+            expected_states[page_idx].copy_(source_cpu[row])
+            if page_idx > 0:
+                expected_pending[page_idx] = 0
+        # Whole-allocation comparison covers untouched pages, null-page header,
+        # header reservation, replay records, conv prefix, and page-tail padding.
+        torch.testing.assert_close(storage.cpu().view(torch.int32), expected.view(torch.int32), rtol=0, atol=0)

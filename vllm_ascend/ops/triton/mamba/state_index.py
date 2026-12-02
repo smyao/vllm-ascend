@@ -48,10 +48,13 @@ def _scatter_ssm_states_kernel(
     state_ptr,
     indices_ptr,
     source_ptr,
+    pending_lens_ptr,
     stride_state_batch: tl.int64,
     stride_indices,
     stride_source_batch: tl.int64,
+    stride_pending: tl.int64,
     row_size: tl.constexpr,
+    HAS_PENDING: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     block_idx = tl.program_id(0)
@@ -69,6 +72,11 @@ def _scatter_ssm_states_kernel(
         values,
         mask=mask,
     )
+    if HAS_PENDING:
+        # Only one tile publishes each page header. No tile reads the header:
+        # consumers must wait for the whole scatter kernel, not this store.
+        if block_idx == 0:
+            tl.store(pending_lens_ptr + state_idx * stride_pending, 0, mask=state_idx > 0)
 
 
 def _validate_state_and_indices(
@@ -110,6 +118,7 @@ def _validate_scatter_inputs(
     state: torch.Tensor,
     indices: torch.Tensor,
     source: torch.Tensor,
+    pending_lens: torch.Tensor | None,
 ) -> None:
     _validate_state_and_indices(state, indices)
     expected_shape = (indices.numel(), *state.shape[1:])
@@ -119,6 +128,15 @@ def _validate_scatter_inputs(
         raise ValueError("source and state must be on the same device")
     if source.numel() > 0 and not source[0].is_contiguous():
         raise ValueError("each source row must be contiguous")
+    if pending_lens is not None:
+        if pending_lens.ndim != 1 or pending_lens.shape[0] != state.shape[0]:
+            raise ValueError("pending_lens must be 1D with one entry per physical state row")
+        if pending_lens.dtype not in (torch.int32, torch.int64):
+            raise TypeError("pending_lens must have int32 or int64 dtype")
+        if pending_lens.device != state.device:
+            raise ValueError("pending_lens and state must be on the same device")
+        if pending_lens.stride(0) <= 0:
+            raise ValueError("pending_lens stride(0) must be positive")
 
 
 def gather_ssm_states(
@@ -171,6 +189,8 @@ def scatter_ssm_states_(
     state: torch.Tensor,
     indices: torch.Tensor,
     source: torch.Tensor,
+    *,
+    pending_lens: torch.Tensor | None = None,
 ) -> None:
     """Write dense state rows into selected slots of a padded state cache.
 
@@ -178,8 +198,14 @@ def scatter_ssm_states_(
     contiguous and padding is represented by ``state.stride(0)``. ``indices``
     select physical rows and may be unsorted or non-contiguous. ``source``
     must have the logical state shape and contiguous inner dimensions.
+
+    Optional ``pending_lens`` is a strided INT32/INT64 vector with one entry
+    per physical state row. The same launch clears its selected nonzero-page
+    entries while replacing the checkpoint. Page zero's header, unselected
+    headers, replay records, and padding are preserved. Later consumers must
+    run after the complete scatter kernel; headers are not completion flags.
     """
-    _validate_scatter_inputs(state, indices, source)
+    _validate_scatter_inputs(state, indices, source, pending_lens)
     if indices.numel() == 0:
         return
 
@@ -189,10 +215,13 @@ def scatter_ssm_states_(
         state,
         indices,
         source,
+        pending_lens,
         state.stride(0),
         indices.stride(0),
         source.stride(0),
+        pending_lens.stride(0) if pending_lens is not None else 0,
         row_size=row_size,
+        HAS_PENDING=pending_lens is not None,
         BLOCK_SIZE=STATE_IO_BLOCK_SIZE,
         num_warps=8,
     )

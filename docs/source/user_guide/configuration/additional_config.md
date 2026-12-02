@@ -94,6 +94,13 @@ ordinary target input step. The next verify restores any pending accepted
 records before evaluating new candidates. Checkpoint boundaries and state
 handoffs may require earlier materialization.
 
+In mixed prefill/decode batches, prefill restores pending records while
+gathering its initial state, then clears the pending count while writing its
+final checkpoint. These operations share the existing gather/scatter launches,
+avoiding separate restoration and reset launches for each prefill layer.
+Fresh prefill rows ignore old record contents on recycled pages. Exported
+internal prefix checkpoints still reset their own destination-page counts.
+
 Deferred flush currently rejects KV transfer configurations. Connectors can
 publish a layer before acceptance and materialization complete; the existing
 per-round ReplaySSM path remains available for those deployments.

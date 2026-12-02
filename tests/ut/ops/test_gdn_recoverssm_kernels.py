@@ -161,3 +161,86 @@ def test_materialize_passes_initial_mask_then_clears_all_selected_headers(kernel
     commit_module.reset_gdn_pending_state(pending, indices, valid_offsets=offsets)
     assert clear.calls[1][1]["valid_offsets_ptr"] is offsets
     assert clear.calls[1][1]["HAS_VALID_OFFSETS"]
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_prefill_gather_restores_into_output_in_one_launch(kernels, monkeypatch, dtype):
+    gather, materialize, clear = RecordingKernel(), RecordingKernel(), RecordingKernel()
+    monkeypatch.setattr(commit_module, "_gather_gdn_pending_state_kernel", gather)
+    monkeypatch.setattr(commit_module, "_materialize_gdn_pending_state_kernel", materialize)
+    monkeypatch.setattr(commit_module, "_clear_gdn_pending_lens_kernel", clear)
+    arguments = verify_arguments()
+    state, records = arguments["checkpoint_state"], arguments["replay_cache"]
+    counts = torch.zeros(4, 8, dtype=torch.int32)[:, 0]
+    indices = torch.tensor([2, -99, 2, -99], dtype=torch.int32)[::2]
+    initial = torch.tensor([True, False, False, False])[::2]
+    for pending in (0, 6):
+        counts[2] = pending
+        output = commit_module.gather_gdn_pending_state(
+            state,
+            indices,
+            initial,
+            replay_state=records,
+            pending_lens=counts,
+            spec_query_len=8,
+            replay_capacity=14,
+            output_dtype=dtype,
+        )
+        assert output.shape == (2, *state.shape[1:])
+        assert output.dtype == dtype and output.is_contiguous()
+        assert output.data_ptr() != state.data_ptr()
+        _, call = gather.calls[-1]
+        assert call["out_ptr"] is output
+        assert call["state_ptr"] is state
+        assert call["replay_ptr"] is records
+        assert call["pending_lens_ptr"] is counts
+        assert call["replay_strides"] == records.stride()
+        assert call["stride_pending_lens"] == 8
+        assert call["stride_state_indices"] == call["stride_has_initial_state"] == 2
+        assert call["MAX_PENDING"] == 6
+    assert len(gather.calls) == 2
+    assert gather.calls[0][0] == gather.calls[1][0]
+    assert not materialize.calls and not clear.calls
+
+
+@pytest.mark.parametrize(
+    "override,error",
+    [
+        ({"has_initial_state": torch.ones(1)}, "boolean vector"),
+        ({"has_initial_state": torch.ones(2, dtype=torch.bool)}, "boolean vector"),
+        ({"pending_lens": torch.zeros(4)}, "integer vector"),
+        ({"pending_lens": torch.zeros(1, dtype=torch.int32).expand(4)}, "positive strides"),
+        ({"output_dtype": torch.float16}, "FP32 or BF16"),
+    ],
+)
+def test_prefill_gather_rejects_invalid_metadata(kernels, override, error):
+    arguments = verify_arguments()
+    kwargs = dict(
+        checkpoints=arguments["checkpoint_state"],
+        state_indices=arguments["state_indices"],
+        has_initial_state=torch.ones(1, dtype=torch.bool),
+        replay_state=arguments["replay_cache"],
+        pending_lens=torch.zeros(4, dtype=torch.int32),
+        spec_query_len=8,
+        replay_capacity=14,
+    )
+    kwargs.update(override)
+    with pytest.raises(ValueError, match=error):
+        commit_module.gather_gdn_pending_state(**kwargs)
+
+
+def test_prefill_gather_empty_rows_do_not_launch(kernels, monkeypatch):
+    gather = RecordingKernel()
+    monkeypatch.setattr(commit_module, "_gather_gdn_pending_state_kernel", gather)
+    arguments = verify_arguments()
+    output = commit_module.gather_gdn_pending_state(
+        arguments["checkpoint_state"],
+        torch.empty(0, dtype=torch.int32),
+        torch.empty(0, dtype=torch.bool),
+        replay_state=arguments["replay_cache"],
+        pending_lens=torch.zeros(4, dtype=torch.int32),
+        spec_query_len=8,
+        replay_capacity=14,
+    )
+    assert output.shape == (0, 6, 4, 4)
+    assert not gather.calls

@@ -496,6 +496,44 @@ def gdn_recoverssm_commit(
 
 
 @triton.jit
+def _reconstruct_gdn_pending_tile(
+    state_ptrs,
+    records,
+    count,
+    offs_k,
+    offs_v,
+    mask_k,
+    mask_v,
+    stride_replay_pos: tl.constexpr,
+    stride_replay_dim: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+):
+    # Keep materialize and fused gather on the same FP32 reconstruction order.
+    # The checkpoint is loaded after replay to limit its live tile lifetime.
+    correction_sum = tl.zeros([BV, BK], tl.float32)
+    decay_product = tl.full([BK], 1.0, tl.float32)
+    for offset in range(count):
+        correction, normalized_k, decay = _load_gdn_commit_record(
+            records + (count - offset - 1) * stride_replay_pos,
+            offs_k,
+            offs_v,
+            mask_k,
+            mask_v,
+            stride_replay_dim,
+            K,
+            V,
+        )
+        weighted_k = normalized_k * decay_product
+        correction_sum = tl.fma(correction[:, None], weighted_k[None, :], correction_sum)
+        decay_product *= decay
+    initial = tl.load(state_ptrs, mask_v[:, None] & mask_k[None, :], 0.0).to(tl.float32)
+    return initial * decay_product[None, :] + correction_sum
+
+
+@triton.jit
 def _materialize_gdn_pending_state_kernel(
     state_ptr,
     replay_ptr,
@@ -544,25 +582,22 @@ def _materialize_gdn_pending_state_kernel(
         tl.store(state_ptrs, float("nan"), mask_state)
         return
     count = count.to(tl.int32)
-    correction_sum = tl.zeros([BV, BK], tl.float32)
-    decay_product = tl.full([BK], 1.0, tl.float32)
     records = replay_ptr + page * replay_strides[0] + pid_h * replay_strides[1]
-    for offset in range(count):
-        correction, normalized_k, decay = _load_gdn_commit_record(
-            records + (count - offset - 1) * replay_strides[2],
-            offs_k,
-            offs_v,
-            mask_k,
-            mask_v,
-            replay_strides[3],
-            K,
-            V,
-        )
-        weighted_k = normalized_k * decay_product
-        correction_sum = tl.fma(correction[:, None], weighted_k[None, :], correction_sum)
-        decay_product *= decay
-    initial = tl.load(state_ptrs, mask_state, 0.0)
-    result = initial * decay_product[None, :] + correction_sum
+    result = _reconstruct_gdn_pending_tile(
+        state_ptrs,
+        records,
+        count,
+        offs_k,
+        offs_v,
+        mask_k,
+        mask_v,
+        replay_strides[2],
+        replay_strides[3],
+        K,
+        V,
+        BK,
+        BV,
+    )
     tl.store(state_ptrs, result, mask_state)
 
 
@@ -586,6 +621,146 @@ def _clear_gdn_pending_lens_kernel(
         active &= offsets > 0
     ptrs = pending_lens_ptr + pages * stride_pending_lens
     tl.store(ptrs, 0, active)
+
+
+@triton.jit
+def _gather_gdn_pending_state_kernel(
+    state_ptr,
+    replay_ptr,
+    pending_lens_ptr,
+    state_indices_ptr,
+    has_initial_state_ptr,
+    out_ptr,
+    state_strides: tl.constexpr,
+    replay_strides: tl.constexpr,
+    stride_pending_lens: tl.constexpr,
+    stride_state_indices: tl.constexpr,
+    stride_has_initial_state: tl.constexpr,
+    NUM_HEADS: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    MAX_PENDING: tl.constexpr,
+):
+    pid_v, pid_h, pid_b = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    offs_k = tl.arange(0, BK)
+    offs_v = pid_v * BV + tl.arange(0, BV)
+    mask_k = offs_k < K
+    mask_v = offs_v < V
+    mask_state = mask_v[:, None] & mask_k[None, :]
+    out_ptrs = out_ptr + (pid_b * NUM_HEADS + pid_h) * V * K + offs_v[:, None] * K + offs_k[None, :]
+    page = tl.load(state_indices_ptr + pid_b * stride_state_indices).to(tl.int64)
+    has_initial_state = tl.load(has_initial_state_ptr + pid_b * stride_has_initial_state)
+    if (page <= 0) | ~has_initial_state:
+        # Fresh pages may contain arbitrary headers or records from a previous
+        # request. Do not inspect either before deciding to produce zero state.
+        tl.store(out_ptrs, 0.0, mask_state)
+        return
+    count = tl.load(pending_lens_ptr + page * stride_pending_lens)
+    valid_count = (count >= 0) & (count <= MAX_PENDING)
+    tl.device_assert(valid_count, "GDN RecoverSSM invalid pending length during gather")
+    if not valid_count:
+        tl.store(out_ptrs, float("nan"), mask_state)
+        return
+    state_ptrs = (
+        state_ptr
+        + page * state_strides[0]
+        + pid_h * state_strides[1]
+        + offs_v[:, None] * state_strides[2]
+        + offs_k[None, :] * state_strides[3]
+    )
+    if count == 0:
+        # A complete checkpoint needs no replay accumulator or record reads.
+        result = tl.load(state_ptrs, mask_state, 0.0)
+    else:
+        records = replay_ptr + page * replay_strides[0] + pid_h * replay_strides[1]
+        result = _reconstruct_gdn_pending_tile(
+            state_ptrs,
+            records,
+            count.to(tl.int32),
+            offs_k,
+            offs_v,
+            mask_k,
+            mask_v,
+            replay_strides[2],
+            replay_strides[3],
+            K,
+            V,
+            BK,
+            BV,
+        )
+    # Reconstruction is FP32 even for BF16 output. This preserves the old
+    # materialize-to-FP32, then gather-and-cast numerical order.
+    tl.store(out_ptrs, result, mask_state)
+
+
+def gather_gdn_pending_state(
+    checkpoints: torch.Tensor,
+    state_indices: torch.Tensor,
+    has_initial_state: torch.Tensor,
+    *,
+    replay_state: torch.Tensor,
+    pending_lens: torch.Tensor,
+    spec_query_len: int,
+    replay_capacity: int,
+    output_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Gather current deferred states without modifying any cache or header.
+
+    The result is contiguous ``[rows, HV, V, K]``. Fresh and null rows produce
+    zero state without reading their cache pages. Positive initial-state page
+    indices must be in range. Repeated indices are allowed because all cache
+    accesses are read-only. The caller keeps the source state/records/counts
+    stable until this operation finishes, then publishes prefill checkpoints
+    and resets their headers through its final-state writer.
+    """
+    if checkpoints.ndim != 4:
+        raise ValueError("GDN RecoverSSM checkpoint has incompatible shape")
+    pages, hv, dv, dk = checkpoints.shape
+    validate_gdn_state_replay(checkpoints, replay_state, hv, dv, dk, spec_query_len, replay_capacity)
+    if checkpoints.dtype != torch.float32:
+        raise ValueError("Deferred GDN RecoverSSM requires FP32 checkpoints")
+    if pending_lens.shape != (pages,) or pending_lens.dtype not in (torch.int32, torch.int64):
+        raise ValueError("GDN RecoverSSM pending lengths must be an integer vector indexed by page")
+    if state_indices.ndim != 1 or state_indices.dtype not in (torch.int32, torch.int64):
+        raise ValueError("GDN RecoverSSM state indices must be an integer vector")
+    rows = state_indices.numel()
+    if has_initial_state.shape != (rows,) or has_initial_state.dtype != torch.bool:
+        raise ValueError("GDN RecoverSSM initial-state mask must be a boolean vector indexed by row")
+    if any(t.stride(0) < 1 for t in (pending_lens, state_indices, has_initial_state)):
+        raise ValueError("GDN RecoverSSM page metadata must have positive strides")
+    if any(t.device != checkpoints.device for t in (pending_lens, state_indices, has_initial_state)):
+        raise ValueError("GDN RecoverSSM page metadata must share the cache device")
+    dtype = checkpoints.dtype if output_dtype is None else output_dtype
+    if dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError("Deferred GDN RecoverSSM gather output must be FP32 or BF16")
+    output = torch.empty((rows, hv, dv, dk), dtype=dtype, device=checkpoints.device)
+    if rows == 0:
+        return output
+    block_v = min(triton.next_power_of_2(dv), RECOVERSSM_VALUE_TILE)
+    _gather_gdn_pending_state_kernel[(triton.cdiv(dv, block_v), hv, rows)](
+        state_ptr=checkpoints,
+        replay_ptr=replay_state,
+        pending_lens_ptr=pending_lens,
+        state_indices_ptr=state_indices,
+        has_initial_state_ptr=has_initial_state,
+        out_ptr=output,
+        state_strides=checkpoints.stride(),
+        replay_strides=replay_state.stride(),
+        stride_pending_lens=pending_lens.stride(0),
+        stride_state_indices=state_indices.stride(0),
+        stride_has_initial_state=has_initial_state.stride(0),
+        NUM_HEADS=hv,
+        K=dk,
+        V=dv,
+        BK=triton.next_power_of_2(dk),
+        BV=block_v,
+        MAX_PENDING=replay_capacity - spec_query_len,
+        num_warps=4,
+        enable_fp_fusion=False,
+    )
+    return output
 
 
 def materialize_gdn_pending_state(
